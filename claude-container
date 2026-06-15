@@ -47,11 +47,15 @@
 #   - The current directory is mounted at /workspace (the container's workdir).
 #   - A persistent HOME (the home/ dir next to this script) keeps claude state across runs.
 #   - The host's ~/.claude/.credentials.json is COPIED (hard copy) into the
-#     persistent HOME, once. The host file is only ever READ, never mounted or
-#     written, so switching the host account never affects the container. The
-#     container then owns and refreshes its OWN token independently — letting the
-#     container and host hold different accounts. Delete the container copy
-#     (home/.claude/.credentials.json) to re-seed from the host.
+#     persistent HOME. The host file is only ever READ, never mounted or written,
+#     so switching the host account never affects the container. The container then
+#     owns and refreshes its OWN token — letting the container and host hold
+#     different accounts. It is re-seeded from the host when missing/empty, or when
+#     the container token has EXPIRED *and* belongs to the SAME account as the host
+#     (the shared OAuth refresh token rotates once the host refreshes, leaving the
+#     container unable to refresh itself; a different container account is left
+#     untouched). Delete the container copy (home/.claude/.credentials.json) to
+#     force a re-seed from the host.
 #   - --userns=keep-id keeps file ownership correct in the mounted workspace.
 #   - --firewall locks egress to an allowlist (see init-firewall.sh).
 set -euo pipefail
@@ -541,21 +545,147 @@ HOST_CREDS="$HOME/.claude/.credentials.json"
 CONTAINER_CREDS="$STATE_HOME/.claude/.credentials.json"
 [ -f "$HOST_CREDS" ] || die "no host credentials at $HOST_CREDS — run 'claude' on the host and log in first (subscription)."
 
+# --- credential helpers (jq preferred, python3 fallback; both optional) --------------
+# These let the seed decision below inspect the OAuth token's expiry and the account it
+# belongs to WITHOUT ever printing a secret. If neither jq nor python3 is present they
+# fail "unknown", and seeding falls back to the missing/empty rule only.
+_creds_expires_at() {  # echo the OAuth expiresAt (epoch ms) of a credentials file, else nothing
+  local f="$1"; [ -s "$f" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '(.claudeAiOauth.expiresAt // .expiresAt) // empty' "$f" 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1])); o=d.get("claudeAiOauth",d); e=o.get("expiresAt")
+ print(e if e is not None else "")
+except Exception: pass' "$f" 2>/dev/null
+  fi
+}
+_oauth_account() {  # echo oauthAccount.accountUuid recorded in a HOME's .claude.json, else nothing
+  local f="$1/.claude.json"; [ -s "$f" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.oauthAccount.accountUuid // empty' "$f" 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("oauthAccount",{}).get("accountUuid","") or "")
+except Exception: pass' "$f" 2>/dev/null
+  fi
+}
+
+# Pre-seed the container HOME's .claude.json so Claude boots straight into the session
+# rather than stopping at a prompt. A fresh container HOME has valid seeded credentials
+# but none of the per-HOME/per-folder state Claude expects, so it treats every launch as
+# a first run. We set two things, merging into any existing .claude.json without clobbering
+# other keys (and skipping the write when both are already satisfied):
+#   - hasCompletedOnboarding=true   -> skip the welcome/login/theme WIZARD (which reads as
+#     a login prompt even though the token is fine); lastOnboardingVersion mirrors the host.
+#   - projects["/workspace"].hasTrustDialogAccepted=true -> skip "Do you trust the files in
+#     /workspace?". /workspace is always the container workdir, so the key is constant; the
+#     user explicitly launched the container on this dir, inside a sandbox, so it's trusted.
+_seed_claude_json() {
+  local cj="$STATE_HOME/.claude.json" hostj="$HOME/.claude.json"
+  [ -s "$cj" ] || { echo '{}' > "$cj"; chmod 600 "$cj" 2>/dev/null || true; }
+  if command -v jq >/dev/null 2>&1; then
+    local onb trust; onb="$(jq -r '.hasCompletedOnboarding // false' "$cj" 2>/dev/null)"
+    trust="$(jq -r '.projects["/workspace"].hasTrustDialogAccepted // false' "$cj" 2>/dev/null)"
+    [ "$onb" = "true" ] && [ "$trust" = "true" ] && return 0
+    local ver tmp; ver="$(jq -r '.lastOnboardingVersion // empty' "$hostj" 2>/dev/null)"; tmp="$(mktemp)"
+    if jq --arg v "$ver" '
+          .hasCompletedOnboarding = true
+          | (if $v != "" then .lastOnboardingVersion = $v else . end)
+          | .projects = (.projects // {})
+          | .projects["/workspace"] = ((.projects["/workspace"] // {}) + {hasTrustDialogAccepted: true})
+        ' "$cj" >"$tmp" 2>/dev/null; then
+      cat "$tmp" >"$cj"   # truncate-in-place: preserves the file's owner/perms
+    fi
+    rm -f "$tmp"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$cj" "$hostj" <<'PY' 2>/dev/null || true
+import json,sys
+cj,hostj=sys.argv[1],sys.argv[2]
+try: d=json.load(open(cj))
+except Exception: d={}
+changed=False
+if d.get("hasCompletedOnboarding") is not True:
+    d["hasCompletedOnboarding"]=True; changed=True
+    try:
+        v=json.load(open(hostj)).get("lastOnboardingVersion")
+        if v: d["lastOnboardingVersion"]=v
+    except Exception: pass
+ws=d.setdefault("projects",{}).setdefault("/workspace",{})
+if ws.get("hasTrustDialogAccepted") is not True:
+    ws["hasTrustDialogAccepted"]=True; changed=True
+if changed: json.dump(d, open(cj,"w"))
+PY
+  fi
+}
+
+# The container always runs the host's claude binary, bind-mounted read-only at
+# /usr/local/bin/claude. But Claude's startup install-health check expects a *native*
+# install at ~/.local/bin/claude; not finding one, it prints
+#   "claude command at .../.local/bin/claude missing or broken … run claude install to repair"
+# and self-"repairs" by copying a ~250MB clone of itself into ~/.local/share/claude/versions
+# — wasting space and defeating the whole point of bind-mounting the live binary. We pre-empt
+# that: point ~/.local/bin/claude at the bind-mount (so the check passes and the live binary
+# is what runs) and drop any prior self-installed copy. DISABLE_UPDATES (set in the container
+# env) then keeps Claude from ever touching it again. ~/.local/bin sits ahead of /usr/local/bin
+# on the container PATH, so this symlink also makes `claude` resolve to the live binary.
+_ensure_claude_install() {
+  rm -rf "$STATE_HOME/.local/share/claude" 2>/dev/null || true   # stale ~250MB self-install
+  mkdir -p "$STATE_HOME/.local/bin"
+  local link="$STATE_HOME/.local/bin/claude"
+  if [ ! -L "$link" ] || [ "$(readlink "$link" 2>/dev/null)" != "/usr/local/bin/claude" ]; then
+    rm -f "$link" 2>/dev/null || true
+    ln -s /usr/local/bin/claude "$link"
+  fi
+}
+
 # Hard copy: seed the container's OWN credentials from the host, so the container
 # keeps an account independent of the host (switch the host account freely without
 # affecting the container). The host file is only ever READ.
 #
-# Re-seed whenever the container copy is missing OR empty/zero-byte: an interrupted
-# older run could leave a 0-byte file owned by the container's mapped root, and the
-# old "[ ! -f ]" guard would then never re-copy — wedging login permanently. We rm
-# first because that stale file may not be writable by us (only removable via the
-# dir we own); the fresh copy is created owned by the host user (uid 1000), which
+# Re-seed whenever the container copy is:
+#  (1) missing OR empty/zero-byte — an interrupted older run could leave a 0-byte file
+#      owned by the container's mapped root, and the old "[ ! -f ]" guard would then
+#      never re-copy, wedging login permanently; OR
+#  (2) EXPIRED *and* on the SAME account as the host. The container starts from a copy
+#      of the host's token, so the two share one OAuth refresh token; once the host
+#      refreshes, that shared refresh token rotates and the container's stale copy can
+#      no longer refresh itself — so when its access token lapses it drops to a login
+#      prompt. Re-seeding from the (fresh) host token recovers it. We gate this on the
+#      accounts matching (via oauthAccount.accountUuid in each HOME's .claude.json) so a
+#      deliberately DIFFERENT container account is never silently clobbered; if the
+#      container has no recorded account yet, there's nothing distinct to protect.
+# We rm first because a stale file may not be writable by us (only removable via the dir
+# we own); the fresh copy is created owned by the host user (uid 1000), which
 # --userns=keep-id maps to the in-container claude user so it can refresh its token.
+reseed_creds=0
 if [ ! -s "$CONTAINER_CREDS" ]; then
+  reseed_creds=1
+else
+  c_exp="$(_creds_expires_at "$CONTAINER_CREDS")"; now_ms=$(( $(date +%s) * 1000 ))
+  # 5-minute grace: also re-seed a token about to lapse, so it doesn't die mid-session.
+  if [ -n "$c_exp" ] && [ "$c_exp" -lt "$(( now_ms + 300000 ))" ] 2>/dev/null; then
+    host_acct="$(_oauth_account "$HOME")"; cont_acct="$(_oauth_account "$STATE_HOME")"
+    if [ -z "$cont_acct" ] || { [ -n "$host_acct" ] && [ "$cont_acct" = "$host_acct" ]; }; then
+      reseed_creds=1
+      echo "claude-container: container token expired — re-seeding from host (same account)." >&2
+    else
+      echo "claude-container: WARN: container token expired but it's a DIFFERENT account than the host; not re-seeding. Log in inside the container, or delete $CONTAINER_CREDS to adopt the host account." >&2
+    fi
+  fi
+fi
+if [ "$reseed_creds" = 1 ]; then
   rm -f "$CONTAINER_CREDS" 2>/dev/null || true
   cp "$HOST_CREDS" "$CONTAINER_CREDS"
   chmod 600 "$CONTAINER_CREDS"
 fi
+
+# Valid creds alone aren't enough to boot straight in. Seed the container HOME so Claude
+# skips its first-run wizard (reads as a login prompt) and the /workspace trust prompt, and
+# point ~/.local/bin/claude at the bind-mounted binary so it doesn't warn / self-install.
+_seed_claude_json
+_ensure_claude_install
 
 # Never leak an API key into the container: that silently flips billing to
 # pay-per-token instead of the subscription. Strip it from the child env.
@@ -604,6 +734,9 @@ PODMAN_ARGS=(
   -w /workspace
   -e HOME=/home/claude
   -e TERM="${TERM:-xterm-256color}"
+  # The claude binary is the host's, bind-mounted read-only — it must never try to update
+  # or reinstall itself (that would 250MB-clone into HOME and fight the read-only mount).
+  -e DISABLE_UPDATES=1
 )
 
 # --- project-owned skills + memories (set by apply_project_config when a config

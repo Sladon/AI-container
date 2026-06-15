@@ -266,6 +266,15 @@ current state** so you always have its pre-session form to fall back on.
   (override → `~/.local/bin/claude` → `PATH`), resolves it through symlinks with
   `readlink -f`, and bind-mounts that ELF binary read-only into `debian:trixie-slim`,
   so the container always runs your current Claude version and the image stays small.
+  The container runs with `DISABLE_UPDATES=1` and points `~/.local/bin/claude` at the
+  mount, so Claude never tries to self-update or "repair" its install (which would clone
+  a ~250 MB copy of itself into the HOME and print a *"claude command … missing or
+  broken"* warning) — it just runs the bind-mounted binary.
+- **Boots straight in (no first-run prompts).** On launch the container's `.claude.json`
+  is pre-seeded so Claude skips its first-run **onboarding wizard**
+  (`hasCompletedOnboarding`) and the **"Do you trust the files in /workspace?"** prompt
+  (`projects["/workspace"].hasTrustDialogAccepted`) — you deliberately launched the
+  sandbox on this dir, so it's trusted. Existing `.claude.json` keys are preserved.
 - **Workspace.** Your current directory is mounted at `/workspace` (the workdir).
   `--userns=keep-id` keeps files you create owned by your host user.
 - **Persistent HOME.** The `home/` directory next to the launcher is mounted as the container's HOME so
@@ -278,9 +287,17 @@ current state** so you always have its pre-session form to fall back on.
   `~/.claude/.credentials.json` is **copied** into the container HOME. The host file is
   only ever **read** — never mounted or written — so switching the host account never
   touches the container. The container then owns and refreshes its **own** token, so the
-  container and host can hold **different accounts**. Re-seed by deleting the container
-  copy (`home/.claude/.credentials.json`); it's re-copied automatically if it's ever
-  missing or empty (e.g. a 0-byte file left by an interrupted run).
+  container and host can hold **different accounts**. It is **re-seeded automatically**
+  when (a) the container copy is missing or empty (e.g. a 0-byte file left by an
+  interrupted run), or (b) the container token has **expired** *and* belongs to the
+  **same account** as the host. Case (b) exists because both sides start from one copied
+  token and therefore share a single OAuth refresh token; once the host refreshes, that
+  shared refresh token rotates and the container's stale copy can no longer refresh
+  itself — so its access token eventually lapses and Claude drops to a login prompt.
+  Re-seeding from the fresh host token recovers it. A container deliberately logged into
+  a **different** account is never clobbered (the accounts are compared via
+  `oauthAccount.accountUuid` in each HOME's `.claude.json`); to adopt the host account
+  there, log in inside the container or delete the container copy.
 - **No API-key leak.** `ANTHROPIC_API_KEY` is unset before launch so you stay on the
   subscription.
 - **Firewall (opt-in).** `--firewall` runs `init-firewall.sh` inside the container
@@ -310,6 +327,24 @@ current state** so you always have its pre-session form to fall back on.
   `claude` is on your `PATH` (e.g. an npm-global or `~/.local/bin` install), or point
   `CLAUDE_CONTAINER_CLAUDE` straight at the binary.
 - **`no host credentials`** — run `claude` on the host once and log in (subscription).
+- **Claude asks me to log in *inside* the container** — two distinct causes:
+  - **First-run onboarding wizard (most common).** A fresh container HOME has valid
+    credentials but no `hasCompletedOnboarding` flag in `home/.claude.json`, so Claude
+    shows its welcome/login/theme wizard on every launch even though the token is fine
+    (you can confirm the token works with `claude -p "hi"` inside the container). The
+    launcher now seeds `hasCompletedOnboarding: true` so it boots straight in; **exit and
+    relaunch** to pick it up.
+  - **Expired token.** The container's copied token expired and (sharing one rotated
+    OAuth refresh token with the host) couldn't refresh. The launcher now auto-re-seeds an
+    expired token from the host when it's the same account; on an older launcher or a
+    different account, delete `home/.claude/.credentials.json` and relaunch to re-copy the
+    fresh host token.
+- **`claude command at …/.local/bin/claude missing or broken · run claude install to
+  repair`** — Claude's install self-check expected a native install and tried to "repair"
+  it (cloning ~250 MB into the HOME). The launcher now sets `DISABLE_UPDATES=1` and points
+  `~/.local/bin/claude` at the bind-mounted binary, so this no longer appears. If you saw
+  it on an older launcher, just relaunch; delete `home/.local/share/claude` to reclaim the
+  space from the stray self-install.
 - **`command not found` for go/node/python** — the image ships no runtimes; install on
   demand: `dev add go node`, `--tools "go node"`, or a project `mise.toml`. See
   **Toolchains**.

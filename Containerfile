@@ -91,6 +91,11 @@ RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/init-firewall.sh /usr
 USER claude
 WORKDIR /workspace
 ENV HOME=/home/claude
+# The claude binary is bind-mounted from the host (read-only) at runtime, so the container
+# must never try to update or reinstall it. Without this, Claude's install-health check
+# clones a ~250MB copy of itself into HOME and warns about a "missing or broken" install.
+# (The launcher also sets this via -e for already-built images; here it's the image default.)
+ENV DISABLE_UPDATES=1
 
 # entrypoint optionally provisions toolchains (CLAUDE_CONTAINER_TOOLS / project
 # mise config) and raises the egress firewall (CLAUDE_FIREWALL=1), then execs

@@ -1,0 +1,4 @@
+# Persistent container HOME: Claude state, OAuth credentials, caches, and every
+# mise-installed toolchain. This is runtime state seeded/owned per machine — never
+# commit it (it contains live credentials). The launcher creates it on demand.
+home/

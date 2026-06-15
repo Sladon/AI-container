@@ -6,12 +6,15 @@
 #   claude-container --shell               drop into a bash shell in the container instead
 #   claude-container --firewall [...]      raise the egress allowlist firewall first
 #   claude-container -p 5173:5173 [...]    publish a port to the host (repeatable; for web dev)
+#   claude-container --network NAME [...]  join a shared network (creating it if missing) so 2+
+#                                          containers reach each other by name (e.g. front <-> back)
 #   claude-container --tools "go node"     install toolchains (via mise) before launch
 #   claude-container --setup               (re)run the per-project setup wizard
 #   claude-container --promote             copy this project's skills/memories into the global pool
 #   claude-container --usb /dev/ttyUSB0    pass a USB/serial device through (repeatable; e.g. ESP32)
 #   claude-container --rebuild             (re)build the image, then run
 #   claude-container --no-backup           skip the pre-run backup of the project
+#   claude-container --follow-host         adopt the host's currently-active account (e.g. after a claude-swap/cswap switch)
 #   claude-container --help
 #
 # Toolchains:
@@ -42,6 +45,14 @@
 #   existing backup is replaced. Files ignored by git (.gitignore / global excludes)
 #   are skipped. Disable with --no-backup or CLAUDE_CONTAINER_NO_BACKUP=1.
 #
+# Safe auto mode:
+#   Claude launches in its classifier-driven `auto` permission mode by default: safe
+#   actions (reads, edits/builds/tests in /workspace, installing already-declared deps)
+#   run unattended, while questionable ones (force-push, prod deploys, curl|bash) still
+#   prompt and data exfiltration is hard-denied. This is the *safe* auto mode — NOT
+#   --dangerously-skip-permissions. Override with CLAUDE_CONTAINER_PERMISSION_MODE
+#   (=default / =plan / = empty to opt out); a --permission-mode you pass yourself wins.
+#
 # Design (see PROGRESS.md next to this script):
 #   - The host's live native claude binary is bind-mounted in (always current, no 239M image).
 #   - The current directory is mounted at /workspace (the container's workdir).
@@ -55,7 +66,10 @@
 #     (the shared OAuth refresh token rotates once the host refreshes, leaving the
 #     container unable to refresh itself; a different container account is left
 #     untouched). Delete the container copy (home/.claude/.credentials.json) to
-#     force a re-seed from the host.
+#     force a re-seed from the host. Pass --follow-host to make the container ADOPT
+#     the host's currently-active account on launch (re-seeds creds + syncs the
+#     oauthAccount) — the way to pick up a claude-swap/cswap switch without the
+#     manual delete.
 #   - --userns=keep-id keeps file ownership correct in the mounted workspace.
 #   - --firewall locks egress to an allowlist (see init-firewall.sh).
 set -euo pipefail
@@ -262,6 +276,188 @@ select_pool_items() {
   done
 }
 
+# Interactive CHECKBOX multi-select. Reads "name<TAB>desc" lines on stdin and lets the
+# user toggle them on the controlling terminal: ↑/↓ (or j/k) move, SPACE toggles, 'a'
+# toggles all, ENTER confirms, q/ESC cancels (chooses nothing). Chosen names are printed
+# one per line on stdout, so it's a drop-in for select_pool_items everywhere the old
+# number-typing picker was used. The whole UI is drawn on /dev/tty, so stdout stays clean
+# for capture (these run inside $(...) / process substitution). Names listed in $2 are
+# flagged with '*' (e.g. "already present") but start UNCHECKED — preserving the additive
+# model (leave them be to keep them; check one to (re)copy/add it). With no usable terminal
+# (scripted/headless) it falls back to select_pool_items so non-interactive runs still work.
+#   $1 = noun for the header; $2 = space-separated names to flag with '*';
+#   $3 = what the '*' marker means (default "already present").
+pick_multi() {
+  local what="$1" flagged=" ${2:-} " legend="${3:-already present}"
+  local names=() descs=() nm ds i
+  while IFS=$'\t' read -r nm ds; do
+    [ -n "$nm" ] || continue
+    names+=("$nm"); descs+=("$ds")
+  done
+  local n=${#names[@]}
+  if [ "$n" -eq 0 ]; then echo "  (none found)" >&2; return 0; fi
+
+  # No usable terminal (can't open /dev/tty for both read+write) -> number picker.
+  if ! { { : </dev/tty; } 2>/dev/null && { : >/dev/tty; } 2>/dev/null; }; then
+    { for i in "${!names[@]}"; do printf '%s\t%s\n' "${names[$i]}" "${descs[$i]}"; done; } \
+      | select_pool_items "$what" "${2:-}" "$legend"
+    return 0
+  fi
+
+  local checked=() cur=0 key rest saved rendered=0
+  for ((i=0; i<n; i++)); do checked+=(0); done
+  saved="$(stty -g </dev/tty)"
+  _pick_restore() { stty "$saved" </dev/tty 2>/dev/null || true; printf '\033[?25h' >/dev/tty 2>/dev/null || true; }
+  trap '_pick_restore' EXIT INT TERM
+  stty -echo -icanon min 1 time 0 </dev/tty 2>/dev/null || true
+  printf '\033[?25l' >/dev/tty 2>/dev/null || true   # hide cursor while navigating
+
+  _render() {
+    [ "$rendered" = 1 ] && printf '\033[%dA' "$((n+2))" >/dev/tty   # rewind over prior frame
+    rendered=1
+    { printf '\r\033[K  %s — SPACE toggle · ↑/↓ move · a all · ENTER ok · q cancel\n' "$what"
+      printf '\r\033[K  (* = %s)\n' "$legend"
+      local j box ptr mk
+      for j in "${!names[@]}"; do
+        box='[ ]'; ptr='  '; mk=' '
+        [ "${checked[$j]}" = 1 ] && box='[x]'
+        [ "$j" = "$cur" ] && ptr='> '
+        case "$flagged" in *" ${names[$j]} "*) mk='*';; esac
+        printf '\r\033[K%s%s %s%-22s %s\n' "$ptr" "$box" "$mk" "${names[$j]}" "${descs[$j]}"
+      done
+    } >/dev/tty
+  }
+
+  _render
+  while IFS= read -rsn1 key </dev/tty; do
+    case "$key" in
+      $'\033')   # ESC: arrow escape sequence, or a bare ESC (cancel)
+        read -rsn2 -t 0.05 rest </dev/tty 2>/dev/null || rest=''
+        case "$rest" in
+          '[A') cur=$(( (cur-1+n)%n ));;
+          '[B') cur=$(( (cur+1)%n ));;
+          '')   for i in "${!checked[@]}"; do checked[$i]=0; done; break;;
+        esac;;
+      ' ')       checked[$cur]=$(( checked[cur] ^ 1 ));;
+      a|A)       local allon=1; for i in "${!checked[@]}"; do [ "${checked[$i]}" = 0 ] && { allon=0; break; }; done
+                 local v=$(( 1 - allon )); for i in "${!checked[@]}"; do checked[$i]=$v; done;;
+      j)         cur=$(( (cur+1)%n ));;
+      k)         cur=$(( (cur-1+n)%n ));;
+      q|Q)       for i in "${!checked[@]}"; do checked[$i]=0; done; break;;
+      ''|$'\r')  break;;   # ENTER = confirm
+    esac
+    _render
+  done
+
+  _pick_restore; trap - EXIT INT TERM
+  printf '\n' >/dev/tty 2>/dev/null || true
+  for i in "${!names[@]}"; do
+    [ "${checked[$i]}" = 1 ] && printf '%s\n' "${names[$i]}"
+  done
+}
+
+# Interactive SINGLE-select. Reads "value<TAB>label" lines on stdin and lets the user
+# pick exactly one on the controlling terminal: ↑/↓ (or j/k) move, ENTER selects,
+# q/ESC cancels (prints nothing). The chosen VALUE — not the label — is printed on
+# stdout, so it's capture-friendly ($(...)); all UI is drawn on /dev/tty. Two sentinel
+# values get special handling so a fixed list can also offer "nothing" and "type your
+# own": value "__NEW__" renders as a "type a new one" entry — choosing it drops out of
+# raw mode and prompts (via ask) for free text, which becomes the result; value
+# "__NONE__" resolves to the empty string (use it for a "none"/isolated choice — an
+# actually-empty value field can't be used because `read` strips the leading tab). With
+# no usable terminal (scripted/headless) it falls back to a numbered text prompt so
+# non-interactive runs still work.
+#   $1 = header noun; $2 = prompt shown when the "__NEW__" entry is chosen.
+pick_one() {
+  local header="$1" newprompt="${2:-Enter a value}"
+  local vals=() labels=() v l i
+  while IFS=$'\t' read -r v l; do
+    [ -n "$v$l" ] || continue          # skip fully-blank lines
+    vals+=("$v"); labels+=("$l")
+  done
+  local n=${#vals[@]}
+  if [ "$n" -eq 0 ]; then return 0; fi
+
+  # No usable terminal (can't open /dev/tty for both read+write) -> numbered prompt.
+  if ! { { : </dev/tty; } 2>/dev/null && { : >/dev/tty; } 2>/dev/null; }; then
+    for i in "${!vals[@]}"; do printf '  %2d) %s\n' "$((i+1))" "${labels[$i]}" >&2; done
+    local pick; pick="$(ask "Pick $header by number [1]: " 1)"
+    case "$pick" in *[!0-9]*|'') pick=1;; esac
+    { [ "$pick" -ge 1 ] && [ "$pick" -le "$n" ]; } || pick=1
+    local chosen="${vals[$((pick-1))]}"
+    [ "$chosen" = "__NONE__" ] && chosen=""
+    [ "$chosen" = "__NEW__" ] && chosen="$(ask "$newprompt: ")"
+    printf '%s' "$chosen"
+    return 0
+  fi
+
+  local cur=0 key rest saved rendered=0 cancelled=0
+  saved="$(stty -g </dev/tty)"
+  _one_restore() { stty "$saved" </dev/tty 2>/dev/null || true; printf '\033[?25h' >/dev/tty 2>/dev/null || true; }
+  trap '_one_restore' EXIT INT TERM
+  stty -echo -icanon min 1 time 0 </dev/tty 2>/dev/null || true
+  printf '\033[?25l' >/dev/tty 2>/dev/null || true   # hide cursor while navigating
+
+  _render_one() {
+    [ "$rendered" = 1 ] && printf '\033[%dA' "$((n+1))" >/dev/tty   # rewind over prior frame
+    rendered=1
+    { printf '\r\033[K  %s — ↑/↓ move · ENTER select · q cancel\n' "$header"
+      local j ptr
+      for j in "${!labels[@]}"; do
+        ptr='  '; [ "$j" = "$cur" ] && ptr='> '
+        printf '\r\033[K%s%s\n' "$ptr" "${labels[$j]}"
+      done
+    } >/dev/tty
+  }
+
+  _render_one
+  while IFS= read -rsn1 key </dev/tty; do
+    case "$key" in
+      $'\033')   # ESC: arrow escape sequence, or a bare ESC (cancel)
+        read -rsn2 -t 0.05 rest </dev/tty 2>/dev/null || rest=''
+        case "$rest" in
+          '[A') cur=$(( (cur-1+n)%n ));;
+          '[B') cur=$(( (cur+1)%n ));;
+          '')   cancelled=1; break;;
+        esac;;
+      j)         cur=$(( (cur+1)%n ));;
+      k)         cur=$(( (cur-1+n)%n ));;
+      q|Q)       cancelled=1; break;;
+      ''|$'\r')  break;;   # ENTER = confirm
+    esac
+    _render_one
+  done
+
+  _one_restore; trap - EXIT INT TERM
+  printf '\n' >/dev/tty 2>/dev/null || true
+  [ "$cancelled" = 1 ] && return 0
+
+  local chosen="${vals[$cur]}"
+  [ "$chosen" = "__NONE__" ] && chosen=""
+  [ "$chosen" = "__NEW__" ] && chosen="$(ask "$newprompt: ")"
+  printf '%s' "$chosen"
+}
+
+# ── shared container network helpers (so 2+ containers reach each other by name) ──────
+# Existing podman networks, one per line (the always-present rootless default "podman"
+# is included — joining it works too).
+list_networks() { podman network ls --format '{{.Name}}' 2>/dev/null | awk 'NF'; }
+# Ensure a network exists, creating it on first use. Rootless podman gives a created
+# network a DNS-enabled bridge (aardvark-dns) by default, so members resolve each other
+# by their --network-alias / container name with no extra config.
+ensure_network() {
+  local net="$1"
+  podman network exists "$net" 2>/dev/null && return 0
+  echo "claude-container: creating shared network '$net'" >&2
+  podman network create "$net" >/dev/null
+}
+# Sanitize a string into a DNS label usable as a --network-alias (lowercase; any char
+# outside [a-z0-9-] -> '-'; collapse/trim dashes). Empty result falls back to "claude-peer".
+net_alias_for() {
+  local a; a="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-//; s/-*$//')"
+  printf '%s' "${a:-claude-peer}"
+}
+
 # Rebuild <dir>/MEMORY.md (the per-project memory index) from every *.md present, one
 # "- [name](file) — description" pointer per memory. Removes the index when empty.
 regen_memory_index() {
@@ -296,22 +492,28 @@ run_setup_wizard() {
   echo "  (Enter accepts the [default]; saved to .claude-container/, git-ignored)" >&2
 
   local ports_in tools_in det
-  ports_in="$(ask "Publish ports host:container (space-separated) [none]: ")"
+  ports_in="$(ask "Publish ports — 5173 or host:container (space-separated) [none]: ")"
   det="$(detect_project_tools)"
   tools_in="$(ask "Toolchains to install via mise [${det:-none}]: " "$det")"
 
-  echo "MCP servers (from mcp-catalog.json):" >&2
-  local names=() i=1 key desc
-  while IFS=$'\t' read -r key desc; do
-    names+=("$key"); printf "  %2d) %-20s %s\n" "$i" "$key" "$desc" >&2; i=$((i+1))
-  done < <(jq -r 'to_entries[] | select(.key|startswith("_")|not) | "\(.key)\t\(.value.description)"' "$CATALOG")
-  local pick_in; pick_in="$(ask "Select MCPs by number (space-separated) [none]: ")"
+  echo "Shared network (containers on the same one reach each other by name):" >&2
+  # Single-select: isolated (default), any existing podman network, or type a new name.
+  local net_in
+  net_in="$(
+    { printf '%s\t%s\n' "__NONE__" "isolated — no shared network (default)"
+      while IFS= read -r nw; do
+        [ -n "$nw" ] && printf '%s\tjoin "%s"\n' "$nw" "$nw"
+      done < <(list_networks)
+      printf '%s\t%s\n' "__NEW__" "＋ create / join a new network by name…"
+    } | pick_one "Shared network" "New network name"
+  )"
 
-  local selected=() n
-  for n in $pick_in; do
-    case "$n" in *[!0-9]*) continue;; esac
-    [ "$n" -ge 1 ] && [ "$n" -le "${#names[@]}" ] && selected+=("${names[$((n-1))]}")
-  done
+  echo "MCP servers (from mcp-catalog.json):" >&2
+  local selected=() s
+  while IFS= read -r s; do [ -n "$s" ] && selected+=("$s"); done < <(
+    jq -r 'to_entries[] | select(.key|startswith("_")|not) | "\(.key)\t\(.value.description)"' "$CATALOG" \
+      | pick_multi "MCP servers" "" "selected"
+  )
 
   # per-MCP required tools (unioned) + secret/env prompts
   local env_overrides="{}" sel var prompt val reqtool
@@ -336,7 +538,7 @@ run_setup_wizard() {
   fi
   local skills_add=()
   while IFS= read -r sk; do [ -n "$sk" ] && skills_add+=("$sk"); done < <(
-    list_skills_pool | select_pool_items "skills" "$present_skills" "already in this project"
+    list_skills_pool | pick_multi "skills" "$present_skills" "already in this project"
   )
   mkdir -p "$cfgdir/skills"
   for sk in ${skills_add[@]+"${skills_add[@]}"}; do
@@ -357,7 +559,7 @@ run_setup_wizard() {
   fi
   local mems_add=()
   while IFS= read -r mf; do [ -n "$mf" ] && mems_add+=("$mf"); done < <(
-    list_mem_pool | select_pool_items "memories" "$present_mems" "already in this project"
+    list_mem_pool | pick_multi "memories" "$present_mems" "already in this project"
   )
   mkdir -p "$cfgdir/memory"
   for mf in ${mems_add[@]+"${mems_add[@]}"}; do
@@ -385,9 +587,10 @@ run_setup_wizard() {
   jq -n --argjson ports "$ports_arr" --argjson tools "$tools_arr" \
         --argjson sel "$sel_arr" --argjson envov "$env_overrides" \
         --argjson skills "$skills_arr" --argjson mems "$mems_arr" \
+        --arg net "$net_in" \
         --slurpfile cat "$CATALOG" \
     '$cat[0] as $c
-     | { version:1, ports:$ports, tools:$tools,
+     | { version:1, ports:$ports, tools:$tools, network:$net,
          mcps: ( reduce ($sel[]) as $k ({}; .[$k] = ( $c[$k]
                   | { transport, command, args,
                       env: ((.env // {}) | with_entries(.value = ($envov[$k][.key] // ""))),
@@ -400,7 +603,7 @@ run_setup_wizard() {
             + ( if (.value.env|length)>0 then { env:.value.env } else {} end ) ) ) ) }' \
      "$cfg" > "$mcpjson"
 
-  echo "  saved → ${cfg#$WORKDIR/}  (ports: $(jq -r '.ports|join(" ")//"none"' "$cfg" | sed 's/^$/none/'); tools: $(jq -r '.tools|join(" ")' "$cfg"); mcps: $(jq -r '.mcps|keys|join(" ")' "$cfg" | sed 's/^$/none/'); skills: $(jq -r '.skills|join(" ")' "$cfg" | sed 's/^$/none/'); memories: $(jq -r '.memories|join(" ")' "$cfg" | sed 's/^$/none/'))" >&2
+  echo "  saved → ${cfg#$WORKDIR/}  (ports: $(jq -r '.ports|join(" ")//"none"' "$cfg" | sed 's/^$/none/'); net: ${net_in:-none}; tools: $(jq -r '.tools|join(" ")' "$cfg"); mcps: $(jq -r '.mcps|keys|join(" ")' "$cfg" | sed 's/^$/none/'); skills: $(jq -r '.skills|join(" ")' "$cfg" | sed 's/^$/none/'); memories: $(jq -r '.memories|join(" ")' "$cfg" | sed 's/^$/none/'))" >&2
 }
 
 # read the saved project config and fold it into PORTS / TOOLS / MCP_CONFIG_PATH / EXTRA_DOMAINS.
@@ -413,6 +616,8 @@ apply_project_config() {
   [ -n "${t// /}" ] && TOOLS="${TOOLS:+$TOOLS }${t% }"
   [ "$(jq -r '.mcps | length' "$cfg")" -gt 0 ] && MCP_CONFIG_PATH="/workspace/.claude-container/mcp.json"
   EXTRA_DOMAINS="$(jq -r '.firewall_domains[]?' "$cfg" | tr '\n' ' ')"
+  # A --network on the CLI wins; otherwise adopt the project's saved network (if any).
+  [ -z "$NETWORK" ] && NETWORK="$(jq -r '.network // empty' "$cfg")"
 
   # Project-owned skills + memories. Ensure both dirs exist and always bind-mount them,
   # even when the project picked none: the memory mount is what makes Claude's
@@ -441,7 +646,7 @@ do_promote() {
   local pool_sk chosen=() x promoted_sk=()
   pool_sk="$(list_skills_pool | cut -f1 | tr '\n' ' ')"
   while IFS= read -r x; do [ -n "$x" ] && chosen+=("$x"); done < <(
-    list_project_skills | select_pool_items "skills to promote" "$pool_sk" "already in the pool"
+    list_project_skills | pick_multi "skills to promote" "$pool_sk" "already in the pool"
   )
   mkdir -p "$SKILLS_POOL"
   for x in ${chosen[@]+"${chosen[@]}"}; do
@@ -453,7 +658,7 @@ do_promote() {
   chosen=()
   pool_mem="$(list_mem_pool | cut -f1 | tr '\n' ' ')"
   while IFS= read -r x; do [ -n "$x" ] && chosen+=("$x"); done < <(
-    list_project_mems | select_pool_items "memories to promote" "$pool_mem" "already in the pool"
+    list_project_mems | pick_multi "memories to promote" "$pool_mem" "already in the pool"
   )
   mkdir -p "$MEM_POOL"
   for x in ${chosen[@]+"${chosen[@]}"}; do
@@ -470,12 +675,14 @@ DO_FIREWALL=0
 DO_BACKUP=1
 DO_SETUP=0    # --setup -> (re)run the per-project setup wizard
 DO_PROMOTE=0  # --promote -> copy this project's skills/memories up into the global pool
+DO_FOLLOW_HOST=0  # --follow-host -> adopt the host's currently-active account (re-seed + sync oauthAccount)
 [ "${CLAUDE_CONTAINER_NO_BACKUP:-0}" = "1" ] && DO_BACKUP=0
 ENTRY="claude"
 ARGS=()
 PORTS=()      # -p host:container values to publish
 USB_DEVS=()   # --usb /dev/... devices to pass through
 TOOLS=""      # --tools "go node ..." -> provisioned by the entrypoint via mise
+NETWORK=""    # --network NAME -> create-or-join a shared podman network (peer reachability)
 while [ $# -gt 0 ]; do
   case "$1" in
     --rebuild)   DO_REBUILD=1 ;;
@@ -484,9 +691,13 @@ while [ $# -gt 0 ]; do
     --firewall) DO_FIREWALL=1 ;;
     --setup)    DO_SETUP=1 ;;
     --promote)  DO_PROMOTE=1 ;;
+    --follow-host) DO_FOLLOW_HOST=1 ;;
     -p|--publish)
       [ $# -ge 2 ] || die "$1 needs a value, e.g. -p 5173:5173"
       PORTS+=("$2"); shift ;;
+    --network|--net)
+      [ $# -ge 2 ] || die "$1 needs a name, e.g. --network claudenet"
+      NETWORK="$2"; shift ;;
     --tools)
       [ $# -ge 2 ] || die "--tools needs a value, e.g. --tools \"go node\""
       TOOLS="${TOOLS:+$TOOLS }$2"; shift ;;
@@ -569,6 +780,45 @@ _oauth_account() {  # echo oauthAccount.accountUuid recorded in a HOME's .claude
     python3 -c 'import json,sys
 try: print(json.load(open(sys.argv[1])).get("oauthAccount",{}).get("accountUuid","") or "")
 except Exception: pass' "$f" 2>/dev/null
+  fi
+}
+_oauth_email() {  # echo oauthAccount.emailAddress recorded in a HOME's .claude.json, for a human-readable label
+  local f="$1/.claude.json"; [ -s "$f" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.oauthAccount.emailAddress // empty' "$f" 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("oauthAccount",{}).get("emailAddress","") or "")
+except Exception: pass' "$f" 2>/dev/null
+  fi
+}
+_sync_oauth_account() {  # copy the host's whole .oauthAccount block into the container's .claude.json
+  # Used by --follow-host: claude-swap/cswap rewrites both .credentials.json AND the
+  # oauthAccount block in .claude.json, so adopting a swap means mirroring both — else
+  # the container runs the new token but still shows (and compares against, for future
+  # same-account re-seeds) the OLD account's identity. Other .claude.json keys are kept.
+  local cj="$STATE_HOME/.claude.json" hostj="$HOME/.claude.json"
+  [ -s "$hostj" ] || return 0
+  [ -s "$cj" ] || { echo '{}' > "$cj"; chmod 600 "$cj" 2>/dev/null || true; }
+  if command -v jq >/dev/null 2>&1; then
+    local tmp; tmp="$(mktemp)"
+    if jq -s '.[0].oauthAccount as $o | .[1] | (if $o != null then .oauthAccount = $o else . end)' \
+         "$hostj" "$cj" >"$tmp" 2>/dev/null; then
+      cat "$tmp" >"$cj"   # truncate-in-place: preserves the file's owner/perms
+    fi
+    rm -f "$tmp"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$cj" "$hostj" <<'PY' 2>/dev/null || true
+import json,sys
+cj,hostj=sys.argv[1],sys.argv[2]
+try: d=json.load(open(cj))
+except Exception: d={}
+try:
+    o=json.load(open(hostj)).get("oauthAccount")
+    if o is not None:
+        d["oauthAccount"]=o; json.dump(d, open(cj,"w"))
+except Exception: pass
+PY
   fi
 }
 
@@ -662,6 +912,15 @@ _ensure_claude_install() {
 reseed_creds=0
 if [ ! -s "$CONTAINER_CREDS" ]; then
   reseed_creds=1
+elif [ "$DO_FOLLOW_HOST" = 1 ]; then
+  # --follow-host: unconditionally adopt the host's currently-active account (e.g. the
+  # one claude-swap/cswap just switched to). Re-seed the token regardless of expiry or
+  # which account the container held; the oauthAccount sync below realigns the identity.
+  reseed_creds=1
+  host_acct="$(_oauth_account "$HOME")"; cont_acct="$(_oauth_account "$STATE_HOME")"
+  if [ -n "$host_acct" ] && [ "$host_acct" != "$cont_acct" ]; then
+    echo "claude-container: --follow-host — adopting host account ${host_acct} (was ${cont_acct:-none})." >&2
+  fi
 else
   c_exp="$(_creds_expires_at "$CONTAINER_CREDS")"; now_ms=$(( $(date +%s) * 1000 ))
   # 5-minute grace: also re-seed a token about to lapse, so it doesn't die mid-session.
@@ -680,12 +939,28 @@ if [ "$reseed_creds" = 1 ]; then
   cp "$HOST_CREDS" "$CONTAINER_CREDS"
   chmod 600 "$CONTAINER_CREDS"
 fi
+# --follow-host also mirrors the host's account identity, so the container shows the
+# adopted account and future same-account expiry re-seeds compare correctly.
+[ "$DO_FOLLOW_HOST" = 1 ] && _sync_oauth_account
 
 # Valid creds alone aren't enough to boot straight in. Seed the container HOME so Claude
 # skips its first-run wizard (reads as a login prompt) and the /workspace trust prompt, and
 # point ~/.local/bin/claude at the bind-mounted binary so it doesn't warn / self-install.
 _seed_claude_json
 _ensure_claude_install
+
+# Heads-up when the container is running a DIFFERENT account than the host's currently
+# active one (e.g. you switched the host with claude-swap/cswap but didn't pass
+# --follow-host, so the container kept its independent account). Purely informational —
+# we don't change anything — and it tells you how to adopt the host account if that's
+# what you meant. Skipped under --follow-host (they now match) and when either side's
+# account is unknown (no oauthAccount recorded yet → nothing to compare).
+host_acct="$(_oauth_account "$HOME")"; cont_acct="$(_oauth_account "$STATE_HOME")"
+if [ "$DO_FOLLOW_HOST" != 1 ] && [ -n "$host_acct" ] && [ -n "$cont_acct" ] && [ "$host_acct" != "$cont_acct" ]; then
+  host_label="$(_oauth_email "$HOME")"; cont_label="$(_oauth_email "$STATE_HOME")"
+  echo "claude-container: NOTE: container account [${cont_label:-$cont_acct}] differs from host account [${host_label:-$host_acct}]." >&2
+  echo "claude-container:       Running on the container's own account. Relaunch with --follow-host to adopt the host's." >&2
+fi
 
 # Never leak an API key into the container: that silently flips billing to
 # pay-per-token instead of the subscription. Strip it from the child env.
@@ -721,13 +996,30 @@ if [ "${CLAUDE_CONTAINER_NO_LABEL_DISABLE:-0}" != "1" ] \
   SECURITY_ARGS+=(--security-opt label=disable)
 fi
 
+# --- shared network: create-or-join so multiple containers can reach each other by
+# name. We tag this container with a --network-alias derived from the project folder,
+# so a peer on the same network connects to it at http://<alias>:<port> — and the shell
+# prompt's hostname becomes that alias too, to make it obvious which is which. Without
+# --network the container stays on the default isolated pasta net (no peer reachability),
+# exactly as before. (A server still has to bind 0.0.0.0, not 127.0.0.1, to be reachable.)
+NET_ARGS=()
+HOSTNAME_VAL="claude-container"
+if [ -n "$NETWORK" ]; then
+  ensure_network "$NETWORK"
+  NET_ALIAS="$(net_alias_for "$(basename "$WORKDIR")")"
+  NET_ARGS+=(--network "$NETWORK" --network-alias "$NET_ALIAS")
+  HOSTNAME_VAL="$NET_ALIAS"
+  echo "claude-container: network '$NETWORK' — peers reach this container at http://$NET_ALIAS:<port>" >&2
+fi
+
 # --- assemble podman args ---
 PODMAN_ARGS=(
   run --rm -it
   --userns=keep-id
-  --hostname claude-container
+  --hostname "$HOSTNAME_VAL"
   "${SECURITY_ARGS[@]}"
   "${DNS_ARGS[@]}"
+  "${NET_ARGS[@]}"
   -v "$CLAUDE_BIN":/usr/local/bin/claude:ro
   -v "$STATE_HOME":/home/claude
   -v "$WORKDIR":/workspace
@@ -750,8 +1042,19 @@ PODMAN_ARGS=(
 # --- on-demand toolchains: entrypoint runs `mise use -g $CLAUDE_CONTAINER_TOOLS` ---
 [ -n "$TOOLS" ] && PODMAN_ARGS+=(-e "CLAUDE_CONTAINER_TOOLS=$TOOLS")
 
-# --- published ports (web dev): host:container, repeatable ---
-for p in "${PORTS[@]}"; do PODMAN_ARGS+=(-p "$p"); done
+# --- published ports (web dev): host:container, repeatable. A BARE port ("5173",
+# no colon) is read by podman as the CONTAINER port with a RANDOMLY-chosen host
+# port — so your dev server never lands on the port you typed (you'd have to hunt
+# the random one down in `podman ps`). Normalize it to "5173:5173" so the host port
+# matches the container port. Specs that already pin the host side (host:container
+# or ip:host:container) pass through untouched; any trailing /proto is preserved. ---
+for p in "${PORTS[@]}"; do
+  case "$p" in
+    *:*) ;;                 # already host:container (or ip:host:container)
+    *)   p="${p%/*}:$p" ;;  # bare -> same host port (keeps any /tcp,/udp suffix)
+  esac
+  PODMAN_ARGS+=(-p "$p")
+done
 
 # --- USB / serial passthrough (e.g. ESP32): repeatable. --group-add keep-groups
 # carries the host's supplementary groups (dialout) so the device node is writable. ---
@@ -784,5 +1087,29 @@ else
   # would greedily swallow a following prompt arg (claude-container "fix the bug").
   CLAUDE_ARGS=()
   [ -n "$MCP_CONFIG_PATH" ] && CLAUDE_ARGS+=("--mcp-config=$MCP_CONFIG_PATH")
+
+  # --- default to the SAFE auto mode -----------------------------------------
+  # Boot Claude in its classifier-driven `auto` permission mode. Auto mode auto-
+  # approves actions the classifier judges safe (reads, edits/builds/tests within
+  # /workspace, installing already-declared deps), still PROMPTS on questionable
+  # ones (force-push, push-to-default-branch, prod deploys, curl|bash), and hard-
+  # denies data exfiltration. That's the *safe* auto mode — deliberately NOT
+  # --dangerously-skip-permissions / bypassPermissions, which blindly approve
+  # everything. The container's isolation + per-run backup + optional --firewall are
+  # the outer safety net; auto mode is the inner one. Override the mode with
+  # CLAUDE_CONTAINER_PERMISSION_MODE (e.g. =default, =plan, or = empty to opt out);
+  # a --permission-mode / --dangerously-skip-permissions you pass yourself always wins.
+  PERMISSION_MODE="${CLAUDE_CONTAINER_PERMISSION_MODE-auto}"
+  user_set_perm_mode=0
+  for a in ${ARGS[@]+"${ARGS[@]}"}; do
+    case "$a" in
+      --permission-mode|--permission-mode=*|--dangerously-skip-permissions|--allow-dangerously-skip-permissions)
+        user_set_perm_mode=1; break ;;
+    esac
+  done
+  if [ "$user_set_perm_mode" = 0 ] && [ -n "$PERMISSION_MODE" ]; then
+    CLAUDE_ARGS+=("--permission-mode=$PERMISSION_MODE")
+  fi
+
   exec podman "${PODMAN_ARGS[@]}" claude ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"} ${ARGS[@]+"${ARGS[@]}"}
 fi

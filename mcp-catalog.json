@@ -22,7 +22,7 @@
     "firewall": ["cdn.playwright.dev", "playwright.download.prss.microsoft.com"],
     "postinstall": [
       "npx -y playwright install chromium",
-      "sudo env PATH=\"$PATH\" npx -y playwright install-deps chromium"
+      "npx -y playwright install-deps chromium"
     ]
   },
 
@@ -69,6 +69,78 @@
       "GITHUB_PERSONAL_ACCESS_TOKEN": "GitHub personal access token (repo scope)"
     },
     "firewall": ["api.github.com"],
+    "postinstall": []
+  },
+
+  "exa": {
+    "description": "AI web search + code & company research via Exa (real-time)",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "exa-mcp-server"],
+    "tools": ["node"],
+    "env": {
+      "EXA_API_KEY": "Exa API key (from dashboard.exa.ai/api-keys)"
+    },
+    "firewall": ["api.exa.ai"],
+    "postinstall": []
+  },
+
+  "brave-search": {
+    "description": "Brave Search API — web, news, image, video & local search",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@brave/brave-search-mcp-server"],
+    "tools": ["node"],
+    "env": {
+      "BRAVE_API_KEY": "Brave Search API key (from api-dashboard.search.brave.com)"
+    },
+    "firewall": ["api.search.brave.com"],
+    "postinstall": []
+  },
+
+  "memory": {
+    "description": "Persistent knowledge-graph memory across sessions (official)",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-memory"],
+    "tools": ["node"],
+    "env": {},
+    "firewall": [],
+    "postinstall": []
+  },
+
+  "git": {
+    "description": "Read, search & manipulate the project's Git repo (official)",
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-git", "--repository", "/workspace"],
+    "tools": ["python", "uv"],
+    "env": {},
+    "firewall": [],
+    "postinstall": []
+  },
+
+  "time": {
+    "description": "Current time & timezone conversion (official)",
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-time"],
+    "tools": ["python", "uv"],
+    "env": {},
+    "firewall": [],
+    "postinstall": []
+  },
+
+  "postgres": {
+    "description": "PostgreSQL — run queries, explain plans, index tuning & health (read-only)",
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["postgres-mcp", "--access-mode=restricted"],
+    "tools": ["python", "uv"],
+    "env": {
+      "DATABASE_URI": "Postgres connection string (postgresql://user:pass@host:5432/db)"
+    },
+    "firewall": [],
     "postinstall": []
   }
 }

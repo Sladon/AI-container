@@ -26,6 +26,11 @@ it needs mid-session.
 - **Subscription billing, not API key.** The host OAuth token is reused and
   `ANTHROPIC_API_KEY` is stripped from the container env so billing never silently
   flips to pay-per-token.
+- **Safe auto mode by default.** Claude boots in its classifier-driven `auto`
+  permission mode: safe work (reads, edits/builds/tests in `/workspace`, installing
+  already-declared deps) runs unattended, questionable actions (force-push, prod
+  deploys, `curl | bash`) still prompt, and data exfiltration is hard-denied — the
+  *safe* auto mode, not `--dangerously-skip-permissions`.
 
 ## Requirements
 
@@ -76,13 +81,15 @@ claude-container "fix the failing test"   # pass args straight through to claude
 | `claude-container [claude args…]` | Run claude inside a container on the current dir |
 | `claude-container --shell` | Drop into a bash shell in the container instead |
 | `claude-container --firewall […]` | Raise the egress allowlist firewall first |
-| `claude-container -p 5173:5173 […]` | Publish a port to the host (repeatable; web dev) |
+| `claude-container -p 5173:5173 […]` | Publish a port to the host (repeatable; web dev). A bare `5173` maps to host port `5173` |
+| `claude-container --network NAME […]` | Join a shared network (created on first use) so 2+ containers reach each other by name |
 | `claude-container --tools "go node"` | Install toolchains (via mise) before launch |
 | `claude-container --setup` | (Re)run the per-project setup wizard (ports, tools, MCPs, skills, memories) |
 | `claude-container --promote` | Copy this project's own skills/memories up into the global pool |
 | `claude-container --usb /dev/ttyUSB0` | Pass a USB/serial device through (repeatable; e.g. ESP32) |
 | `claude-container --rebuild` | (Re)build the image, then run |
 | `claude-container --no-backup` | Skip the pre-run project backup |
+| `claude-container --follow-host` | Adopt the host's currently-active account (e.g. after a `claude-swap`/`cswap` switch) |
 | `claude-container --help` | Show usage |
 
 Anything not recognized as one of the flags above is passed through verbatim to
@@ -118,28 +125,40 @@ for cgo/native addons? `sudo apt-get install build-essential` inside (ephemeral)
 ## Per-project setup & MCP servers
 
 The **first interactive run** in a project (or `claude-container --setup` anytime)
-runs a small wizard that asks for **ports**, **toolchains**, **MCP servers**,
-**skills**, and **memories**, and saves them — so later runs just apply your choices,
-no prompts.
+runs a small wizard that asks for **ports**, a shared **network**, **toolchains**,
+**MCP servers**, **skills**, and **memories**, and saves them — so later runs just
+apply your choices, no prompts. The **network** is a single-select list (existing
+networks, *isolated*, or *type a new name*): `↑`/`↓` to move, `ENTER` to select.
+The MCP/skill/memory lists are **interactive checkboxes**: `↑`/`↓` to move, `SPACE`
+to toggle, `a` for all, `ENTER` to confirm (`q`/`ESC` cancels). On a terminal that
+can't do that it falls back to typing numbers.
 
 ```
 ── claude-container setup · dtpm-live-data ──────────────
-  Publish ports host:container (space-separated) [none]: 5173:5173
+  Publish ports — 5173 or host:container (space-separated) [none]: 5173
   Toolchains to install via mise [node]: ⏎
-  MCP servers (from mcp-catalog.json):
-     1) context7             Up-to-date docs for libraries & frameworks
-     2) playwright           Drive a real Chromium browser
-     3) sequential-thinking  Structured step-by-step reasoning
-     4) filesystem           Read/write files under /workspace
-     5) fetch                Fetch a URL as markdown
-     6) github               GitHub repos/issues/PRs (asks for a token)
-  Select MCPs by number (space-separated) [none]: 1 2
-  Skills (from skills/ pool):
-     1)   hello              Minimal example skill
-     Add skills by number (space-separated) [none]: 1
-  Memories (from memories/ pool):
-     1)   sample             Example memory
-     Add memories by number (space-separated) [none]: ⏎
+  Shared network (containers on the same one reach each other by name):
+  Shared network — ↑/↓ move · ENTER select · q cancel
+    isolated — no shared network (default)
+  > join "claudenet"
+    ＋ create / join a new network by name…
+  MCP servers — SPACE toggle · ↑/↓ move · a all · ENTER ok · q cancel
+  > [x] context7             Up-to-date docs for libraries & frameworks
+    [x] playwright           Drive a real Chromium browser
+    [ ] sequential-thinking  Structured step-by-step reasoning
+    [ ] filesystem           Read/write files under /workspace
+    [ ] fetch                Fetch a URL as markdown
+    [ ] github               GitHub repos/issues/PRs (asks for a token)
+    [ ] exa                  AI web search + code/company research (API key)
+    [ ] brave-search         Brave web/news/image/video search (API key)
+    [ ] memory               Persistent knowledge-graph memory
+    [ ] git                  Read/search/manipulate the project's Git repo
+    [ ] time                 Current time & timezone conversion
+    [ ] postgres             Query Postgres, explain plans, health (DB URL)
+  Skills — SPACE toggle · ↑/↓ move · a all · ENTER ok · q cancel
+  > [x] hello                Minimal example skill
+  Memories — SPACE toggle · ↑/↓ move · a all · ENTER ok · q cancel
+    [ ] sample               Example memory
   saved → .claude-container/config.json
 ```
 
@@ -148,12 +167,42 @@ is **its own** and is never shared with the host or other projects:
 
 ```
 <project>/.claude-container/
-    config.json   # ports, tools, resolved MCP specs (+ tokens), enabled skills/memories
+    config.json   # ports, network, tools, resolved MCP specs (+ tokens), enabled skills/memories
     mcp.json      # passed to claude as --mcp-config (the servers you picked)
     skills/       # project-owned skill folders (bind-mounted to ~/.claude/skills)
     memory/       # project-owned memories + MEMORY.md (Claude's memory for /workspace)
     .gitignore    # '*' — keeps the whole dir (incl. secrets) out of git
 ```
+
+### Connecting two containers (front ↔ back)
+
+By default each container is **network-isolated** (rootless podman's `pasta` mode) — it
+can reach the host and the internet, but **not other containers**. To let a frontend and
+a backend talk, put them on a **shared network**:
+
+```sh
+# backend project (serves on 4001)
+cd ~/code/backend  && claude-container --network webapp -p 4001:4001
+# frontend project (serves on 5173) — same network
+cd ~/code/frontend && claude-container --network webapp -p 5173:5173
+```
+
+`--network webapp` **creates** the network on first use and **joins** it after that. Each
+container is tagged with a DNS alias derived from its **project folder name**, so peers
+reach it by name:
+
+- From the **frontend container**, the backend is `http://backend:4001` (SSR, API proxy,
+  server-side fetch). The alias is the backend's folder name, lowercased.
+- In the **browser** (which runs on your host, not in a container), keep using
+  `http://localhost:5173` / `http://localhost:4001` — the published ports. A Vite dev
+  proxy bridges the two: point its `target` at `http://backend:4001`.
+
+Two rules carry over from port publishing: the server must bind **`0.0.0.0`** (not
+`127.0.0.1`) to be reachable, and you still `-p` each port you want on the host.
+
+> Don't need named containers? A one-off call from inside a container to a host-published
+> port also works via `http://host.containers.internal:<host-port>` — no shared network
+> required, but you lose name-based addressing.
 
 ### Skills (from the global pool)
 
@@ -258,6 +307,7 @@ current state** so you always have its pre-session form to fall back on.
 | `CLAUDE_CONTAINER_NO_BACKUP` | `0` | Set `1` to skip the pre-run backup |
 | `CLAUDE_CONTAINER_BACKUP_SUFFIX` | `-backup` | Suffix for the sibling backup dir |
 | `CLAUDE_CONTAINER_NO_LABEL_DISABLE` | `0` | Set `1` to keep SELinux confinement (don't add `--security-opt label=disable`) |
+| `CLAUDE_CONTAINER_PERMISSION_MODE` | `auto` | Permission mode Claude launches in (`auto`/`default`/`plan`/`acceptEdits`/`bypassPermissions`); set empty to opt out. A `--permission-mode` you pass yourself wins |
 | `CLAUDE_CONTAINER_MEMORY_KEY` | `-workspace` | Container path key for Claude's `/workspace` memory dir (override if Claude's memory-path scheme changes) |
 
 ## How it works
@@ -298,8 +348,29 @@ current state** so you always have its pre-session form to fall back on.
   a **different** account is never clobbered (the accounts are compared via
   `oauthAccount.accountUuid` in each HOME's `.claude.json`); to adopt the host account
   there, log in inside the container or delete the container copy.
+- **Following a host account switch (`claude-swap`/`cswap`).** Because the container
+  keeps its **own** account, switching the host account (e.g. with
+  [`claude-swap`](https://pypi.org/project/claude-swap/)) does **not** change which
+  account the container runs — by design. To make the container *adopt* whatever
+  account is live on the host right now, launch with **`--follow-host`**: it re-seeds
+  the container's credentials from the host and syncs the `oauthAccount` identity to
+  match, so the container mirrors the host's currently-active account. Without the
+  flag, the container stays on its independent account (or you can force a one-off
+  re-seed by deleting `home/.claude/.credentials.json`).
 - **No API-key leak.** `ANTHROPIC_API_KEY` is unset before launch so you stay on the
   subscription.
+- **Safe auto mode (default).** Claude is launched with `--permission-mode auto`, its
+  classifier-driven "safe auto" mode: it auto-approves actions the classifier deems
+  safe (reads, edits/builds/tests within `/workspace`, installing deps already declared
+  in the project's manifests), still **prompts** on questionable ones (force-push,
+  pushing to the default branch, production deploys, `curl | bash`, irreversible local
+  deletes), and **hard-denies** data exfiltration. This is deliberately *not*
+  `--dangerously-skip-permissions`/`bypassPermissions` (which approves everything
+  blindly) — the container's isolation, per-run backup, and optional `--firewall` are
+  the outer guardrails; auto mode is the inner one. Override the mode with
+  `CLAUDE_CONTAINER_PERMISSION_MODE` (e.g. `default`, `plan`, or empty to opt out), or
+  just pass your own `--permission-mode …` (or `--dangerously-skip-permissions`) — an
+  explicit choice always wins. You can still switch modes mid-session with `Shift+Tab`.
 - **Firewall (opt-in).** `--firewall` runs `init-firewall.sh` inside the container
   (needs `NET_ADMIN`/`NET_RAW`): a default-deny iptables allowlist resolved from a
   curated domain list plus GitHub's published IP ranges. Fail-closed — the container
@@ -339,6 +410,11 @@ current state** so you always have its pre-session form to fall back on.
     expired token from the host when it's the same account; on an older launcher or a
     different account, delete `home/.claude/.credentials.json` and relaunch to re-copy the
     fresh host token.
+- **Container runs the wrong account after a `claude-swap`/`cswap` switch** — expected:
+  the container keeps its **own** account, so a host swap doesn't move it. When the two
+  differ, the launcher prints a `NOTE:` on startup showing both accounts (container vs.
+  host). Relaunch with `claude-container --follow-host` to adopt the host's now-active
+  account (re-seeds creds and syncs the identity). See **How it works → Credentials**.
 - **`claude command at …/.local/bin/claude missing or broken · run claude install to
   repair`** — Claude's install self-check expected a native install and tried to "repair"
   it (cloning ~250 MB into the HOME). The launcher now sets `DISABLE_UPDATES=1` and points
@@ -351,9 +427,13 @@ current state** so you always have its pre-session form to fall back on.
 - **SELinux (Fedora/RHEL): permission-denied on mounts** — under enforcing SELinux the
   launcher auto-adds `--security-opt label=disable`. Opt out with
   `CLAUDE_CONTAINER_NO_LABEL_DISABLE=1` (then mounts need `:z`/`:Z` relabeling instead).
-- **Published port unreachable on `localhost`** — rootless podman publishes on IPv4; if
-  your host resolves `localhost` to IPv6 `::1` only, use `127.0.0.1` (and make the server
-  bind `0.0.0.0`, e.g. `vite dev --host`).
+- **Published port unreachable on `localhost`** — three things to check, in order:
+  (1) the server inside the container must bind `0.0.0.0`, not `127.0.0.1` — e.g.
+  `vite dev --host` (a loopback-only bind is invisible to podman's port forwarding);
+  (2) rootless podman publishes on IPv4, so if your host resolves `localhost` to IPv6
+  `::1` only, use `127.0.0.1`; (3) a bare `5173` now maps to host port `5173` (same
+  number) — older containers started before this fix used a *random* host port (find it
+  with `podman ps`), so relaunch them to get the matching mapping.
 - **A firewall-blocked domain you need** — add it to `ALLOWED_DOMAINS` in
   `init-firewall.sh` and restart the container.
 - **`statsig.anthropic.com` warning under `--firewall`** — harmless; it's telemetry and

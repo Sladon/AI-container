@@ -24,19 +24,54 @@ if command -v mise >/dev/null 2>&1; then
   fi
 fi
 
+# --- 1a. persistent apt cache -----------------------------------------------
+# The container rootfs is ephemeral (--rm): anything apt installs into system
+# paths — the browser system libs Playwright's postinstall pulls in (~95MB), or
+# an ad-hoc `sudo apt-get install ...` mid-session — is discarded on exit and
+# re-downloaded next launch. Redirect apt's package-archive and index caches
+# into the persistent HOME so those downloads happen ONCE; only the (fast) dpkg
+# unpack re-runs each launch. Sandbox::User=root lets apt (invoked via sudo)
+# write the HOME-owned cache dirs without "_apt" permission warnings.
+if command -v apt-get >/dev/null 2>&1; then
+  apt_cache="$HOME/.cache/apt"
+  mkdir -p "$apt_cache/archives/partial" "$apt_cache/lists/partial" 2>/dev/null || true
+  sudo tee /etc/apt/apt.conf.d/01claude-container-cache >/dev/null <<EOF || echo "claude-container: WARN: could not set up persistent apt cache" >&2
+Dir::Cache::archives "$apt_cache/archives";
+Dir::State::lists "$apt_cache/lists";
+APT::Sandbox::User "root";
+EOF
+fi
+
 # --- 1b. MCP server postinstalls (e.g. Playwright's browser + system libs) ---
 # Read the project's .claude-container/config.json (written by the launcher's
 # setup wizard) and run each selected MCP's postinstall commands. Tools they need
 # (node/uv/...) are already installed above. Browser binaries land in the
-# persistent HOME; apt-installed system libs are ephemeral, so this re-runs each
-# launch (fast when already satisfied).
+# persistent HOME (so they install ONCE and the command no-ops thereafter); the
+# apt-installed system libs are ephemeral so this re-runs each launch, but their
+# downloads are cached in HOME by step 1a above — so only the dpkg unpack repeats,
+# not the download.
+#
+# Run each command QUIETLY: capture its output and surface it only on failure.
+# That swallows the noise these commands emit on every launch — Playwright's
+# "install deps first" warning box and apt/dpkg/debconf unpack spew — while still
+# showing the full log if something actually breaks. DEBIAN_FRONTEND keeps any
+# apt invoked here (e.g. `playwright install-deps`) from groping for a dialog TTY.
 CC_CONFIG="/workspace/.claude-container/config.json"
 if [ -f "$CC_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  pi_log="$(mktemp)"
   while IFS= read -r cmd; do
     [ -n "$cmd" ] || continue
-    echo "claude-container: mcp postinstall: $cmd" >&2
-    eval "$cmd" || echo "claude-container: WARN: postinstall failed: $cmd" >&2
+    printf 'claude-container: mcp postinstall: %s ... ' "$cmd" >&2
+    if eval "$cmd" >"$pi_log" 2>&1; then
+      echo "ok" >&2
+    else
+      echo "FAILED" >&2
+      sed 's/^/  | /' "$pi_log" >&2
+      echo "claude-container: WARN: postinstall failed: $cmd" >&2
+    fi
   done < <(jq -r '.mcps // {} | to_entries[] | .value.postinstall[]?' "$CC_CONFIG")
+  rm -f "$pi_log"
 fi
 
 # --- 2. optional egress firewall --------------------------------------------

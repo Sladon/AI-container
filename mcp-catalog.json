@@ -1,0 +1,74 @@
+{
+  "_comment": "Catalog of MCP servers the setup wizard can install per project. Add your own here. Fields per entry: description (shown in the wizard); transport (stdio|http); command + args (how Claude launches it); tools (mise toolchains it needs, e.g. node/python/uv); env (secret/config vars -> prompt text shown in the wizard); firewall (extra egress domains to allow under --firewall); postinstall (shell commands run INSIDE the container before launch, e.g. download a browser). For http servers, set transport=http and url instead of command/args.",
+
+  "context7": {
+    "description": "Up-to-date, version-specific docs for libraries & frameworks",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@upstash/context7-mcp"],
+    "tools": ["node"],
+    "env": {},
+    "firewall": ["mcp.context7.com", "context7.com"],
+    "postinstall": []
+  },
+
+  "playwright": {
+    "description": "Drive a real Chromium browser (navigate, click, screenshot, scrape)",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@playwright/mcp@latest"],
+    "tools": ["node"],
+    "env": {},
+    "firewall": ["cdn.playwright.dev", "playwright.download.prss.microsoft.com"],
+    "postinstall": [
+      "npx -y playwright install chromium",
+      "sudo env PATH=\"$PATH\" npx -y playwright install-deps chromium"
+    ]
+  },
+
+  "sequential-thinking": {
+    "description": "Structured step-by-step reasoning scratchpad",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+    "tools": ["node"],
+    "env": {},
+    "firewall": [],
+    "postinstall": []
+  },
+
+  "filesystem": {
+    "description": "Read/write files under the project workspace (/workspace)",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+    "tools": ["node"],
+    "env": {},
+    "firewall": [],
+    "postinstall": []
+  },
+
+  "fetch": {
+    "description": "Fetch a URL and convert it to markdown for the model",
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-fetch"],
+    "tools": ["python", "uv"],
+    "env": {},
+    "firewall": [],
+    "postinstall": []
+  },
+
+  "github": {
+    "description": "GitHub repos, issues & PRs via the official MCP server",
+    "transport": "stdio",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-github"],
+    "tools": ["node"],
+    "env": {
+      "GITHUB_PERSONAL_ACCESS_TOKEN": "GitHub personal access token (repo scope)"
+    },
+    "firewall": ["api.github.com"],
+    "postinstall": []
+  }
+}

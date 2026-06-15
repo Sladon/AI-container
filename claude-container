@@ -1,0 +1,655 @@
+#!/usr/bin/env bash
+# claude-container — spawn a fresh, isolated podman container with Claude Code ready to run.
+#
+# Usage:
+#   claude-container [claude args...]      run claude inside a container on the current dir
+#   claude-container --shell               drop into a bash shell in the container instead
+#   claude-container --firewall [...]      raise the egress allowlist firewall first
+#   claude-container -p 5173:5173 [...]    publish a port to the host (repeatable; for web dev)
+#   claude-container --tools "go node"     install toolchains (via mise) before launch
+#   claude-container --setup               (re)run the per-project setup wizard
+#   claude-container --promote             copy this project's skills/memories into the global pool
+#   claude-container --usb /dev/ttyUSB0    pass a USB/serial device through (repeatable; e.g. ESP32)
+#   claude-container --rebuild             (re)build the image, then run
+#   claude-container --no-backup           skip the pre-run backup of the project
+#   claude-container --help
+#
+# Toolchains:
+#   The image is slim and ships NO language runtimes. Install them on demand with
+#   mise: pass --tools "go node python", run `dev add go node` inside, or commit a
+#   mise.toml/.tool-versions to the project. Tools persist in the container HOME.
+#
+# Per-project setup (wizard):
+#   The first interactive run in a project (or --setup) prompts for ports, tools,
+#   MCP servers (from mcp-catalog.json), skills (from the skills/ pool), and memories
+#   (from the memories/ pool), saving them to .claude-container/ IN the project
+#   (git-ignored, so each project's setup is its own and never shared with the host or
+#   other projects). Later runs apply it automatically.
+#
+# Skills & memories (global pool <-> project):
+#   skills/ and memories/ next to this script are the GLOBAL pool, shared by every
+#   container. The wizard copies picked ones into the project's .claude-container/, and
+#   on launch they are bind-mounted in: skills -> ~/.claude/skills, and the project's
+#   memory dir -> Claude's file-based memory for /workspace. So memories are OWNED by
+#   the project (generated inside it, never leaking across projects through the shared
+#   HOME), and anything Claude authors persists in .claude-container/. Copy a project's
+#   own skills/memories UP into the pool with --promote; re-running --setup elsewhere
+#   then offers them, and re-running it in an old project surfaces the new pool items.
+#
+# Safety net:
+#   Before launching, a hard copy of the project's INITIAL state is written to a
+#   sibling directory "<name>-backup" (same parent, same name + "-backup"). An
+#   existing backup is replaced. Files ignored by git (.gitignore / global excludes)
+#   are skipped. Disable with --no-backup or CLAUDE_CONTAINER_NO_BACKUP=1.
+#
+# Design (see PROGRESS.md next to this script):
+#   - The host's live native claude binary is bind-mounted in (always current, no 239M image).
+#   - The current directory is mounted at /workspace (the container's workdir).
+#   - A persistent HOME (the home/ dir next to this script) keeps claude state across runs.
+#   - The host's ~/.claude/.credentials.json is COPIED (hard copy) into the
+#     persistent HOME, once. The host file is only ever READ, never mounted or
+#     written, so switching the host account never affects the container. The
+#     container then owns and refreshes its OWN token independently — letting the
+#     container and host hold different accounts. Delete the container copy
+#     (home/.claude/.credentials.json) to re-seed from the host.
+#   - --userns=keep-id keeps file ownership correct in the mounted workspace.
+#   - --firewall locks egress to an allowlist (see init-firewall.sh).
+set -euo pipefail
+
+IMAGE="${CLAUDE_CONTAINER_IMAGE:-claude-container:latest}"
+# Where the image + persistent state live. Default to THIS script's own directory
+# (resolved through symlinks, so a ~/.local/bin/claude-container symlink still finds
+# the repo), so it works no matter where the repo is cloned. Override with
+# CLAUDE_CONTAINER_DIR.
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PROJECT_DIR="${CLAUDE_CONTAINER_DIR:-$SCRIPT_DIR}"
+STATE_HOME="$PROJECT_DIR/home"          # persistent container HOME (auth + state)
+# Where to find the host's live claude binary. By default we search a few common
+# install locations plus PATH (so npm-global, ~/.local/bin, etc. all work).
+# Override with CLAUDE_CONTAINER_CLAUDE to point at a specific binary.
+CLAUDE_BIN_OVERRIDE="${CLAUDE_CONTAINER_CLAUDE:-}"
+# The host's resolvers are link-local (169.254.x.x) and unreachable from the
+# rootless netns, so DNS inside the container must point at a routable resolver.
+CONTAINER_DNS="${CLAUDE_CONTAINER_DNS:-1.1.1.1 8.8.8.8}"
+BACKUP_SUFFIX="${CLAUDE_CONTAINER_BACKUP_SUFFIX:--backup}"  # sibling dir = <name><suffix>
+
+die() { echo "claude-container: $*" >&2; exit 1; }
+
+# Write a hard copy of the project's current state to a sibling "<name>-backup"
+# directory before claude touches anything. Replaces any existing backup. Files
+# ignored by git are skipped so the backup mirrors what git would track.
+backup_project() {
+  local src parent base dest
+  src="$1"
+  case "$src" in /|"$HOME"|"") die "refusing to back up '$src' (too broad); use --no-backup" ;; esac
+  parent="$(dirname "$src")"
+  base="$(basename "$src")"
+  dest="$parent/${base}${BACKUP_SUFFIX}"
+
+  echo "claude-container: backing up initial state -> $dest" >&2
+  rm -rf "$dest"
+  mkdir -p "$dest"
+
+  # Copy a NUL-delimited file list (paths relative to $src) into $dest, preserving
+  # the tree. Reads from stdin.
+  copy_filelist() {
+    while IFS= read -r -d '' f; do
+      mkdir -p "$dest/$(dirname "$f")"
+      cp -a "$src/$f" "$dest/$f"
+    done
+  }
+
+  if git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    # Git repo: copy tracked + untracked-but-not-ignored files. Honors every
+    # .gitignore (nested, global, and .git/info/exclude) exactly as git sees it.
+    git -C "$src" ls-files -z --cached --others --exclude-standard | copy_filelist
+  else
+    # Not a git repo: still honor any .gitignore by pointing a throwaway git index
+    # at the tree (writes only to a temp dir — the source is never modified).
+    local tmpgit; tmpgit="$(mktemp -d)"
+    git --git-dir="$tmpgit" init -q
+    git --git-dir="$tmpgit" --work-tree="$src" -C "$src" \
+        ls-files -z --others --exclude-standard | copy_filelist
+    rm -rf "$tmpgit"
+  fi
+}
+
+# ============================================================================
+# Per-project config + setup wizard.
+#   Everything lives IN the project at .claude-container/ (git-ignored), so it is
+#   scoped to that project and invisible to others. The wizard writes:
+#     .claude-container/config.json  — ports, tools, resolved MCP specs (+ secrets)
+#     .claude-container/mcp.json     — Claude --mcp-config file ({mcpServers:...})
+#     .claude-container/.gitignore   — '*' (keeps the whole dir, incl. secrets, out of git)
+#   MCP definitions come from mcp-catalog.json next to this script.
+# ============================================================================
+CATALOG="$PROJECT_DIR/mcp-catalog.json"
+SKILLS_POOL="$PROJECT_DIR/skills"      # global skills pool (one subdir per skill: <name>/SKILL.md)
+MEM_POOL="$PROJECT_DIR/memories"       # global memories pool (one <name>.md per memory)
+MCP_CONFIG_PATH=""   # set by apply_project_config when the project enables MCPs
+EXTRA_DOMAINS=""     # extra firewall-allowlist domains from selected MCPs
+SKILLS_HOST_DIR=""   # set by apply_project_config -> bind-mounted to ~/.claude/skills
+MEMORY_HOST_DIR=""   # set by apply_project_config -> bind-mounted to the project memory dir
+# Where Claude keeps a project's file-based memory inside the container. It's keyed by
+# the cwd (/workspace), so the key is "-workspace". We bind-mount the project's own
+# memory dir onto this path so memories are owned by the project (and never leak across
+# projects through the shared HOME). Override if Claude's memory-path scheme ever changes.
+CONTAINER_MEMORY_KEY="${CLAUDE_CONTAINER_MEMORY_KEY:--workspace}"
+
+# read a line of user input. Prefer the controlling terminal (works even when our
+# stdin is a pipe and inside while-read loops, which rebind fd 0). When there's no
+# tty (scripted/tests) fall back to fd 3 — a saved copy of the original stdin set
+# up at the start of the wizard — so loop redirections don't steal the answer.
+ask() {
+  local prompt="$1" def="${2:-}" ans
+  if [ -e /dev/tty ] && [ -t 1 ]; then
+    read -r -p "$prompt" ans </dev/tty || ans=""
+  else
+    read -r -p "$prompt" ans <&3 || ans=""
+  fi
+  printf '%s' "${ans:-$def}"
+}
+
+# Read a single scalar field from a file's leading YAML frontmatter block (the part
+# between the first two '---' fences). Used to list pool skills/memories by their
+# name/description without pulling in a YAML parser. Prints the value (trimmed,
+# unquoted) or nothing. Only the top-level `name:`/`description:` keys are needed.
+fm_field() {
+  local file="$1" field="$2"
+  [ -f "$file" ] || return 0
+  awk -v f="$field" '
+    NR==1 && $0!="---" { exit }                 # no frontmatter -> nothing
+    NR==1 { infm=1; next }
+    infm && $0=="---" { exit }                   # end of frontmatter
+    infm {
+      # match "field:" at column 0 (top-level key only)
+      if ($0 ~ "^"f":[[:space:]]*") {
+        sub("^"f":[[:space:]]*", "", $0)
+        sub(/[[:space:]]+$/, "", $0)
+        gsub(/^["\x27]|["\x27]$/, "", $0)        # strip surrounding quotes
+        print; exit
+      }
+    }' "$file"
+}
+
+# auto-detect the project's languages (same markers the in-container `dev` uses).
+detect_project_tools() {
+  local t=()
+  [ -f "$WORKDIR/go.mod" ] && t+=(go)
+  { [ -f "$WORKDIR/package.json" ] || [ -f "$WORKDIR/pnpm-lock.yaml" ]; } && t+=(node)
+  { [ -f "$WORKDIR/pyproject.toml" ] || [ -f "$WORKDIR/requirements.txt" ]; } && t+=(python)
+  [ -f "$WORKDIR/Cargo.toml" ] && t+=(rust)
+  printf '%s' "${t[*]:-}"
+}
+
+# Enumerate the global skills pool as "name<TAB>description" lines (name = the skill's
+# folder, which is what gets copied into a project and discovered by Claude).
+list_skills_pool() {
+  local d nm
+  [ -d "$SKILLS_POOL" ] || return 0
+  for d in "$SKILLS_POOL"/*/; do
+    [ -f "$d/SKILL.md" ] || continue
+    nm="$(basename "$d")"
+    printf '%s\t%s\n' "$nm" "$(fm_field "$d/SKILL.md" description)"
+  done
+}
+
+# Enumerate the global memories pool as "name<TAB>description" lines (name = the file
+# stem; <name>.md is the memory file). README.md is not a memory.
+list_mem_pool() {
+  local f nm
+  [ -d "$MEM_POOL" ] || return 0
+  for f in "$MEM_POOL"/*.md; do
+    [ -f "$f" ] || continue
+    nm="$(basename "$f" .md)"
+    [ "$nm" = "README" ] && continue
+    printf '%s\t%s\n' "$nm" "$(fm_field "$f" description)"
+  done
+}
+
+# Enumerate a PROJECT's own skills / memories as "name<TAB>description" lines (the
+# inverse of the pool listers above) — used by --promote to choose what to copy up.
+list_project_skills() {
+  local d
+  [ -d "$WORKDIR/.claude-container/skills" ] || return 0
+  for d in "$WORKDIR"/.claude-container/skills/*/; do
+    [ -f "$d/SKILL.md" ] || continue
+    printf '%s\t%s\n' "$(basename "$d")" "$(fm_field "$d/SKILL.md" description)"
+  done
+}
+list_project_mems() {
+  local f nm
+  [ -d "$WORKDIR/.claude-container/memory" ] || return 0
+  for f in "$WORKDIR"/.claude-container/memory/*.md; do
+    [ -f "$f" ] || continue
+    nm="$(basename "$f" .md)"
+    [ "$nm" = "MEMORY" ] && continue
+    printf '%s\t%s\n' "$nm" "$(fm_field "$f" description)"
+  done
+}
+
+# Interactive picker over a pool. Reads "name<TAB>desc" lines on stdin; lists them
+# numbered (marking names already present in this project with '*'); prompts for
+# numbers to ADD; prints the chosen names (one per line) on stdout. Additive: items
+# already in the project stay regardless, so re-running setup only ever surfaces the
+# new (unmarked) pool items to pull in. All listing/prompts go to stderr.
+#   $1 = noun in the prompt (e.g. "skills"); $2 = space-separated already-present names;
+#   $3 = what the '*' marker means (default "already present").
+select_pool_items() {
+  local what="$1" present=" ${2:-} " legend="${3:-already present}"
+  local names=() descs=() nm ds i mark pick n
+  while IFS=$'\t' read -r nm ds; do
+    [ -n "$nm" ] || continue
+    names+=("$nm"); descs+=("$ds")
+  done
+  if [ "${#names[@]}" -eq 0 ]; then
+    echo "  (none found)" >&2
+    return 0
+  fi
+  for i in "${!names[@]}"; do
+    mark="  "; case "$present" in *" ${names[$i]} "*) mark=" *";; esac
+    printf "  %2d)%s %-22s %s\n" "$((i+1))" "$mark" "${names[$i]}" "${descs[$i]}" >&2
+  done
+  echo "     (* = $legend; pick it again to (re)copy)" >&2
+  pick="$(ask "Add $what by number (space-separated) [none]: ")"
+  for n in $pick; do
+    case "$n" in *[!0-9]*) continue;; esac
+    [ "$n" -ge 1 ] && [ "$n" -le "${#names[@]}" ] && printf '%s\n' "${names[$((n-1))]}"
+  done
+}
+
+# Rebuild <dir>/MEMORY.md (the per-project memory index) from every *.md present, one
+# "- [name](file) — description" pointer per memory. Removes the index when empty.
+regen_memory_index() {
+  local dir="$1" f nm out=""
+  [ -d "$dir" ] || return 0
+  for f in "$dir"/*.md; do
+    [ -f "$f" ] || continue
+    nm="$(basename "$f" .md)"
+    [ "$nm" = "MEMORY" ] && continue
+    out+="- [$nm]($(basename "$f"))"
+    local ds; ds="$(fm_field "$f" description)"
+    [ -n "$ds" ] && out+=" — $ds"
+    out+=$'\n'
+  done
+  if [ -n "$out" ]; then printf '%s' "$out" > "$dir/MEMORY.md"; else rm -f "$dir/MEMORY.md"; fi
+}
+
+run_setup_wizard() {
+  local cfgdir="$WORKDIR/.claude-container" cfg mcpjson
+  cfg="$cfgdir/config.json"; mcpjson="$cfgdir/mcp.json"
+  command -v jq >/dev/null 2>&1 || die "the setup wizard needs 'jq' on the host"
+  [ -f "$CATALOG" ] || die "MCP catalog not found at $CATALOG"
+  # Save the original stdin to fd 3 for ask() (see ask()). The redirection is
+  # scoped to this brace group: a bare `exec 3<&0 2>/dev/null` would leave
+  # 2>/dev/null in effect for the REST of the script, silently swallowing every
+  # wizard prompt (they all go to stderr) — the user then sees a blank screen
+  # while `read </dev/tty` blocks forever. Scoping keeps fd 3 set but restores
+  # stderr immediately.
+  { exec 3<&0; } 2>/dev/null || true
+
+  echo "── claude-container setup · $(basename "$WORKDIR") ──────────────" >&2
+  echo "  (Enter accepts the [default]; saved to .claude-container/, git-ignored)" >&2
+
+  local ports_in tools_in det
+  ports_in="$(ask "Publish ports host:container (space-separated) [none]: ")"
+  det="$(detect_project_tools)"
+  tools_in="$(ask "Toolchains to install via mise [${det:-none}]: " "$det")"
+
+  echo "MCP servers (from mcp-catalog.json):" >&2
+  local names=() i=1 key desc
+  while IFS=$'\t' read -r key desc; do
+    names+=("$key"); printf "  %2d) %-20s %s\n" "$i" "$key" "$desc" >&2; i=$((i+1))
+  done < <(jq -r 'to_entries[] | select(.key|startswith("_")|not) | "\(.key)\t\(.value.description)"' "$CATALOG")
+  local pick_in; pick_in="$(ask "Select MCPs by number (space-separated) [none]: ")"
+
+  local selected=() n
+  for n in $pick_in; do
+    case "$n" in *[!0-9]*) continue;; esac
+    [ "$n" -ge 1 ] && [ "$n" -le "${#names[@]}" ] && selected+=("${names[$((n-1))]}")
+  done
+
+  # per-MCP required tools (unioned) + secret/env prompts
+  local env_overrides="{}" sel var prompt val reqtool
+  for sel in ${selected[@]+"${selected[@]}"}; do
+    while IFS= read -r reqtool; do
+      [ -n "$reqtool" ] && tools_in="$tools_in $reqtool"
+    done < <(jq -r --arg k "$sel" '.[$k].tools[]?' "$CATALOG")
+    while IFS=$'\t' read -r var prompt; do
+      [ -n "$var" ] || continue
+      val="$(ask "  [$sel] $prompt: ")"
+      env_overrides="$(jq -c --arg k "$sel" --arg v "$var" --arg val "$val" '.[$k] += {($v): $val}' <<<"$env_overrides")"
+    done < <(jq -r --arg k "$sel" '.[$k].env // {} | to_entries[] | "\(.key)\t\(.value)"' "$CATALOG")
+  done
+
+  # --- skills (from the global skills/ pool) ----------------------------------
+  # Pool skills the user picks are copied into the project; on launch the project's
+  # skills/ dir is bind-mounted to ~/.claude/skills so Claude discovers them.
+  echo "Skills (from skills/ pool):" >&2
+  local present_skills="" sk d
+  if [ -d "$cfgdir/skills" ]; then
+    for d in "$cfgdir"/skills/*/; do [ -d "$d" ] && present_skills="$present_skills $(basename "$d")"; done
+  fi
+  local skills_add=()
+  while IFS= read -r sk; do [ -n "$sk" ] && skills_add+=("$sk"); done < <(
+    list_skills_pool | select_pool_items "skills" "$present_skills" "already in this project"
+  )
+  mkdir -p "$cfgdir/skills"
+  for sk in ${skills_add[@]+"${skills_add[@]}"}; do
+    [ -d "$SKILLS_POOL/$sk" ] && { rm -rf "$cfgdir/skills/$sk"; cp -a "$SKILLS_POOL/$sk" "$cfgdir/skills/"; }
+  done
+
+  # --- memories (from the global memories/ pool) ------------------------------
+  # Picked memories are copied into the project's memory/ dir (owned by the project,
+  # bind-mounted into Claude's memory path on launch). MEMORY.md is regenerated.
+  echo "Memories (from memories/ pool):" >&2
+  local present_mems="" mf mn
+  if [ -d "$cfgdir/memory" ]; then
+    for mf in "$cfgdir"/memory/*.md; do
+      [ -f "$mf" ] || continue
+      mn="$(basename "$mf" .md)"; [ "$mn" = "MEMORY" ] && continue
+      present_mems="$present_mems $mn"
+    done
+  fi
+  local mems_add=()
+  while IFS= read -r mf; do [ -n "$mf" ] && mems_add+=("$mf"); done < <(
+    list_mem_pool | select_pool_items "memories" "$present_mems" "already in this project"
+  )
+  mkdir -p "$cfgdir/memory"
+  for mf in ${mems_add[@]+"${mems_add[@]}"}; do
+    [ -f "$MEM_POOL/$mf.md" ] && cp "$MEM_POOL/$mf.md" "$cfgdir/memory/$mf.md"
+  done
+  regen_memory_index "$cfgdir/memory"
+
+  # Recorded lists = everything now present in the project (pool copies + anything
+  # Claude authored in a prior session), so config.json always mirrors reality. The
+  # loops use `|| continue` (not `&& cmd`) so an empty dir yields exit 0 — otherwise
+  # the empty-glob iteration returns 1 and, under `set -o pipefail`, fails the whole
+  # `$(...)` and trips `set -e`.
+  local skills_arr mems_arr
+  skills_arr="$( { for d in "$cfgdir"/skills/*/; do [ -d "$d" ] || continue; basename "$d"; done; } 2>/dev/null | awk 'NF' | jq -R . | jq -cs . )"
+  mems_arr="$( { for mf in "$cfgdir"/memory/*.md; do [ -f "$mf" ] || continue; mn="$(basename "$mf" .md)"; [ "$mn" = "MEMORY" ] && continue; echo "$mn"; done; } 2>/dev/null | awk 'NF' | jq -R . | jq -cs . )"
+
+  local ports_arr tools_arr sel_arr
+  ports_arr="$(printf '%s\n' $ports_in       | awk 'NF'          | jq -R . | jq -cs .)"
+  tools_arr="$(printf '%s\n' $tools_in        | awk 'NF&&!s[$0]++'| jq -R . | jq -cs .)"
+  sel_arr="$(  printf '%s\n' ${selected[@]+"${selected[@]}"} | awk 'NF' | jq -R . | jq -cs .)"
+
+  mkdir -p "$cfgdir"
+  printf '*\n' > "$cfgdir/.gitignore"
+
+  jq -n --argjson ports "$ports_arr" --argjson tools "$tools_arr" \
+        --argjson sel "$sel_arr" --argjson envov "$env_overrides" \
+        --argjson skills "$skills_arr" --argjson mems "$mems_arr" \
+        --slurpfile cat "$CATALOG" \
+    '$cat[0] as $c
+     | { version:1, ports:$ports, tools:$tools,
+         mcps: ( reduce ($sel[]) as $k ({}; .[$k] = ( $c[$k]
+                  | { transport, command, args,
+                      env: ((.env // {}) | with_entries(.value = ($envov[$k][.key] // ""))),
+                      postinstall: (.postinstall // []) } ) ) ),
+         skills: $skills, memories: $mems,
+         firewall_domains: ( [ ($sel[]) as $k | $c[$k].firewall[]? ] | unique ) }' > "$cfg"
+
+  jq '{ mcpServers: ( .mcps | with_entries( .value =
+          ( { command:.value.command, args:.value.args }
+            + ( if (.value.env|length)>0 then { env:.value.env } else {} end ) ) ) ) }' \
+     "$cfg" > "$mcpjson"
+
+  echo "  saved → ${cfg#$WORKDIR/}  (ports: $(jq -r '.ports|join(" ")//"none"' "$cfg" | sed 's/^$/none/'); tools: $(jq -r '.tools|join(" ")' "$cfg"); mcps: $(jq -r '.mcps|keys|join(" ")' "$cfg" | sed 's/^$/none/'); skills: $(jq -r '.skills|join(" ")' "$cfg" | sed 's/^$/none/'); memories: $(jq -r '.memories|join(" ")' "$cfg" | sed 's/^$/none/'))" >&2
+}
+
+# read the saved project config and fold it into PORTS / TOOLS / MCP_CONFIG_PATH / EXTRA_DOMAINS.
+apply_project_config() {
+  local cfg="$WORKDIR/.claude-container/config.json" p t
+  [ -f "$cfg" ] || return 0
+  command -v jq >/dev/null 2>&1 || { echo "claude-container: WARN: jq missing; skipping project config" >&2; return 0; }
+  while IFS= read -r p; do [ -n "$p" ] && PORTS+=("$p"); done < <(jq -r '.ports[]?' "$cfg")
+  t="$(jq -r '.tools[]?' "$cfg" | tr '\n' ' ')"
+  [ -n "${t// /}" ] && TOOLS="${TOOLS:+$TOOLS }${t% }"
+  [ "$(jq -r '.mcps | length' "$cfg")" -gt 0 ] && MCP_CONFIG_PATH="/workspace/.claude-container/mcp.json"
+  EXTRA_DOMAINS="$(jq -r '.firewall_domains[]?' "$cfg" | tr '\n' ' ')"
+
+  # Project-owned skills + memories. Ensure both dirs exist and always bind-mount them,
+  # even when the project picked none: the memory mount is what makes Claude's
+  # file-based memory owned by THIS project (and not shared across every project via the
+  # colliding /workspace key in the common HOME). New skills/memories Claude writes land
+  # here, so they persist with the project and can later be `--promote`d to the pool.
+  local ccdir="$WORKDIR/.claude-container"
+  mkdir -p "$ccdir/skills" "$ccdir/memory"
+  SKILLS_HOST_DIR="$ccdir/skills"
+  MEMORY_HOST_DIR="$ccdir/memory"
+}
+
+# --promote: copy this project's own skills/memories UP into the global pool (skills/,
+# memories/) so future projects' setup wizards can offer them. Pure host-side file copy;
+# never builds the image, touches credentials, or starts a container.
+do_promote() {
+  local ccdir="$WORKDIR/.claude-container"
+  [ -d "$ccdir" ] || die "no .claude-container/ here — run setup or a session in this project first"
+  command -v awk >/dev/null 2>&1 || die "--promote needs 'awk' on the host"
+  { exec 3<&0; } 2>/dev/null || true   # fd 3 for ask() (see ask())
+
+  echo "── claude-container promote · $(basename "$WORKDIR") ──────────────" >&2
+  echo "  Copy this project's skills/memories UP into the global pool ($PROJECT_DIR)." >&2
+
+  echo "Project skills:" >&2
+  local pool_sk chosen=() x promoted_sk=()
+  pool_sk="$(list_skills_pool | cut -f1 | tr '\n' ' ')"
+  while IFS= read -r x; do [ -n "$x" ] && chosen+=("$x"); done < <(
+    list_project_skills | select_pool_items "skills to promote" "$pool_sk" "already in the pool"
+  )
+  mkdir -p "$SKILLS_POOL"
+  for x in ${chosen[@]+"${chosen[@]}"}; do
+    [ -d "$ccdir/skills/$x" ] && { rm -rf "$SKILLS_POOL/$x"; cp -a "$ccdir/skills/$x" "$SKILLS_POOL/"; promoted_sk+=("$x"); }
+  done
+
+  echo "Project memories:" >&2
+  local pool_mem promoted_mem=()
+  chosen=()
+  pool_mem="$(list_mem_pool | cut -f1 | tr '\n' ' ')"
+  while IFS= read -r x; do [ -n "$x" ] && chosen+=("$x"); done < <(
+    list_project_mems | select_pool_items "memories to promote" "$pool_mem" "already in the pool"
+  )
+  mkdir -p "$MEM_POOL"
+  for x in ${chosen[@]+"${chosen[@]}"}; do
+    [ -f "$ccdir/memory/$x.md" ] && { cp "$ccdir/memory/$x.md" "$MEM_POOL/$x.md"; promoted_mem+=("$x"); }
+  done
+
+  echo "  promoted → skills: ${promoted_sk[*]:-none}; memories: ${promoted_mem[*]:-none}" >&2
+  echo "  (now offered by 'claude-container --setup' in any project)" >&2
+}
+
+# --- parse a couple of our own flags; everything else passes through to claude ---
+DO_REBUILD=0
+DO_FIREWALL=0
+DO_BACKUP=1
+DO_SETUP=0    # --setup -> (re)run the per-project setup wizard
+DO_PROMOTE=0  # --promote -> copy this project's skills/memories up into the global pool
+[ "${CLAUDE_CONTAINER_NO_BACKUP:-0}" = "1" ] && DO_BACKUP=0
+ENTRY="claude"
+ARGS=()
+PORTS=()      # -p host:container values to publish
+USB_DEVS=()   # --usb /dev/... devices to pass through
+TOOLS=""      # --tools "go node ..." -> provisioned by the entrypoint via mise
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rebuild)   DO_REBUILD=1 ;;
+    --no-backup) DO_BACKUP=0 ;;
+    --shell)    ENTRY="shell" ;;
+    --firewall) DO_FIREWALL=1 ;;
+    --setup)    DO_SETUP=1 ;;
+    --promote)  DO_PROMOTE=1 ;;
+    -p|--publish)
+      [ $# -ge 2 ] || die "$1 needs a value, e.g. -p 5173:5173"
+      PORTS+=("$2"); shift ;;
+    --tools)
+      [ $# -ge 2 ] || die "--tools needs a value, e.g. --tools \"go node\""
+      TOOLS="${TOOLS:+$TOOLS }$2"; shift ;;
+    --usb)
+      [ $# -ge 2 ] || die "--usb needs a device, e.g. --usb /dev/ttyUSB0"
+      USB_DEVS+=("$2"); shift ;;
+    --help|-h)
+      # print the leading comment block (everything up to 'set -euo pipefail')
+      awk 'NR>=2 && /^#/ {sub(/^# ?/,""); print; next} NR>=2 {exit}' "$0"; exit 0 ;;
+    *) ARGS+=("$1") ;;
+  esac
+  shift
+done
+
+# --- --promote runs entirely on the host (no image / creds / container) -------------
+# Do it right after flag parsing and bail, before any podman machinery.
+WORKDIR="$(pwd)"
+if [ "$DO_PROMOTE" = 1 ]; then
+  do_promote
+  exit 0
+fi
+
+# --- locate the host's live claude binary ---
+# Search, in order: an explicit override, the classic ~/.local/bin/claude install,
+# then the first `claude` on PATH (covers npm-global ~/.npm-global/bin, Homebrew,
+# etc.). Each candidate is resolved through symlinks to the real ELF — that's what
+# gets bind-mounted into the container.
+resolve_claude() {
+  local cand resolved
+  for cand in \
+    "$CLAUDE_BIN_OVERRIDE" \
+    "$HOME/.local/bin/claude" \
+    "$(command -v claude 2>/dev/null || true)"
+  do
+    [ -n "$cand" ] || continue
+    [ -e "$cand" ] || continue
+    resolved="$(readlink -f "$cand" 2>/dev/null)" || continue
+    [ -x "$resolved" ] && { printf '%s\n' "$resolved"; return 0; }
+  done
+  return 1
+}
+CLAUDE_BIN="$(resolve_claude)" || die "claude binary not found. Looked at \$CLAUDE_CONTAINER_CLAUDE, ~/.local/bin/claude, and PATH. Install Claude Code on the host (and ensure 'claude' is on PATH), or set CLAUDE_CONTAINER_CLAUDE."
+
+# --- ensure the image exists (build on first use or on --rebuild) ---
+DNS_ARGS=()
+for d in $CONTAINER_DNS; do DNS_ARGS+=(--dns="$d"); done
+
+if [ "$DO_REBUILD" = 1 ] || ! podman image exists "$IMAGE"; then
+  echo "claude-container: building image $IMAGE ..." >&2
+  podman build "${DNS_ARGS[@]}" -t "$IMAGE" -f "$PROJECT_DIR/Containerfile" "$PROJECT_DIR"
+fi
+
+# --- persistent container HOME (claude state) + live host credentials ---
+mkdir -p "$STATE_HOME/.claude"
+HOST_CREDS="$HOME/.claude/.credentials.json"
+CONTAINER_CREDS="$STATE_HOME/.claude/.credentials.json"
+[ -f "$HOST_CREDS" ] || die "no host credentials at $HOST_CREDS — run 'claude' on the host and log in first (subscription)."
+
+# Hard copy: seed the container's OWN credentials from the host, so the container
+# keeps an account independent of the host (switch the host account freely without
+# affecting the container). The host file is only ever READ.
+#
+# Re-seed whenever the container copy is missing OR empty/zero-byte: an interrupted
+# older run could leave a 0-byte file owned by the container's mapped root, and the
+# old "[ ! -f ]" guard would then never re-copy — wedging login permanently. We rm
+# first because that stale file may not be writable by us (only removable via the
+# dir we own); the fresh copy is created owned by the host user (uid 1000), which
+# --userns=keep-id maps to the in-container claude user so it can refresh its token.
+if [ ! -s "$CONTAINER_CREDS" ]; then
+  rm -f "$CONTAINER_CREDS" 2>/dev/null || true
+  cp "$HOST_CREDS" "$CONTAINER_CREDS"
+  chmod 600 "$CONTAINER_CREDS"
+fi
+
+# Never leak an API key into the container: that silently flips billing to
+# pay-per-token instead of the subscription. Strip it from the child env.
+unset ANTHROPIC_API_KEY
+
+# WORKDIR was set right after flag parsing (the --promote early-exit needs it).
+
+# --- per-project setup: run the wizard on --setup, or on first interactive run in
+# a project that has no config yet; then fold the saved config into the launch. ---
+if [ "$DO_SETUP" = 1 ]; then
+  run_setup_wizard
+elif [ ! -e "$WORKDIR/.claude-container/config.json" ] && [ -t 0 ] && [ -t 1 ]; then
+  run_setup_wizard
+fi
+apply_project_config
+
+# --- snapshot the project's initial state before claude runs ---
+if [ "$DO_BACKUP" = 1 ]; then
+  backup_project "$WORKDIR"
+fi
+
+# --- SELinux (Fedora/RHEL/CentOS): under enforcing SELinux, rootless podman
+# denies access to bind mounts that aren't labeled for the container — the
+# mounted claude binary, HOME, and /workspace all come back permission-denied.
+# We run the container label-unconfined (--security-opt label=disable) rather
+# than relabeling your source tree with :z/:Z, which would mutate host file
+# labels and is slow on large trees (node_modules, etc.). No-op where SELinux
+# isn't enforcing. Set CLAUDE_CONTAINER_NO_LABEL_DISABLE=1 to opt out.
+SECURITY_ARGS=()
+if [ "${CLAUDE_CONTAINER_NO_LABEL_DISABLE:-0}" != "1" ] \
+   && command -v getenforce >/dev/null 2>&1 \
+   && [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+  SECURITY_ARGS+=(--security-opt label=disable)
+fi
+
+# --- assemble podman args ---
+PODMAN_ARGS=(
+  run --rm -it
+  --userns=keep-id
+  --hostname claude-container
+  "${SECURITY_ARGS[@]}"
+  "${DNS_ARGS[@]}"
+  -v "$CLAUDE_BIN":/usr/local/bin/claude:ro
+  -v "$STATE_HOME":/home/claude
+  -v "$WORKDIR":/workspace
+  -w /workspace
+  -e HOME=/home/claude
+  -e TERM="${TERM:-xterm-256color}"
+)
+
+# --- project-owned skills + memories (set by apply_project_config when a config
+# exists). Bind-mounted ON TOP of the HOME mount: skills appear as Claude's personal
+# skills, and the project's own memory dir becomes Claude's file-based memory for
+# /workspace — so memories are owned by this project and never bleed across projects
+# through the shared HOME. Anything Claude writes lands back in .claude-container/. ---
+[ -n "$SKILLS_HOST_DIR" ] && PODMAN_ARGS+=(-v "$SKILLS_HOST_DIR":/home/claude/.claude/skills)
+[ -n "$MEMORY_HOST_DIR" ] && PODMAN_ARGS+=(-v "$MEMORY_HOST_DIR":/home/claude/.claude/projects/$CONTAINER_MEMORY_KEY/memory)
+
+# --- on-demand toolchains: entrypoint runs `mise use -g $CLAUDE_CONTAINER_TOOLS` ---
+[ -n "$TOOLS" ] && PODMAN_ARGS+=(-e "CLAUDE_CONTAINER_TOOLS=$TOOLS")
+
+# --- published ports (web dev): host:container, repeatable ---
+for p in "${PORTS[@]}"; do PODMAN_ARGS+=(-p "$p"); done
+
+# --- USB / serial passthrough (e.g. ESP32): repeatable. --group-add keep-groups
+# carries the host's supplementary groups (dialout) so the device node is writable. ---
+if [ "${#USB_DEVS[@]}" -gt 0 ]; then
+  PODMAN_ARGS+=(--group-add keep-groups)
+  for d in "${USB_DEVS[@]}"; do
+    [ -e "$d" ] || die "USB device not found: $d (is it plugged in?)"
+    PODMAN_ARGS+=(--device "$d")
+  done
+fi
+
+# --- optional egress firewall: needs caps to manage iptables in the netns.
+# Pass any extra allowlist domains the selected MCPs need (see mcp-catalog.json). ---
+if [ "$DO_FIREWALL" = 1 ]; then
+  PODMAN_ARGS+=(
+    --cap-add=NET_ADMIN
+    --cap-add=NET_RAW
+    -e CLAUDE_FIREWALL=1
+  )
+  [ -n "$EXTRA_DOMAINS" ] && PODMAN_ARGS+=(-e "CLAUDE_CONTAINER_EXTRA_DOMAINS=$EXTRA_DOMAINS")
+fi
+
+PODMAN_ARGS+=( "$IMAGE" )
+
+if [ "$ENTRY" = "shell" ]; then
+  exec podman "${PODMAN_ARGS[@]}" /bin/bash
+else
+  # project-selected MCP servers are loaded from the in-project mcp.json. Use the
+  # --mcp-config=<file> (equals) form: --mcp-config is variadic, so the space form
+  # would greedily swallow a following prompt arg (claude-container "fix the bug").
+  CLAUDE_ARGS=()
+  [ -n "$MCP_CONFIG_PATH" ] && CLAUDE_ARGS+=("--mcp-config=$MCP_CONFIG_PATH")
+  exec podman "${PODMAN_ARGS[@]}" claude ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+fi

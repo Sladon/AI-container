@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# dev — install/manage language toolchains inside the container, on demand.
+#
+# Thin, friendly wrapper around `mise`. Tools install under $HOME (a mounted,
+# persistent dir), so they survive container restarts — install once, reuse.
+#
+# Usage:
+#   dev                      auto-detect this project's languages and install them
+#   dev add go node python   install specific tools globally (mise use -g ...)
+#   dev ls                   list installed tools
+#   dev <anything else>      passed straight through to `mise`
+#
+# Examples:
+#   dev add node@22 go         # pin versions
+#   dev add pnpm               # extra CLIs (pnpm, uv, ripgrep, ...) work too
+set -euo pipefail
+
+if ! command -v mise >/dev/null 2>&1; then
+  echo "dev: mise is not installed in this image" >&2
+  exit 1
+fi
+
+# Map common project markers -> the mise tool that builds them.
+detect_tools() {
+  local -a tools=()
+  [ -f go.mod ]                                   && tools+=(go)
+  { [ -f package.json ] || [ -f pnpm-lock.yaml ] || [ -f package-lock.json ]; } && tools+=(node)
+  { [ -f pyproject.toml ] || [ -f requirements.txt ] || [ -f setup.py ]; }       && tools+=(python)
+  [ -f Cargo.toml ]                               && tools+=(rust)
+  [ -f Gemfile ]                                  && tools+=(ruby)
+  printf '%s\n' "${tools[@]:-}"
+}
+
+case "${1:-}" in
+  ""|detect|auto)
+    # If the project already declares tools (mise.toml/.tool-versions), honor it.
+    if [ -f mise.toml ] || [ -f .mise.toml ] || [ -f .tool-versions ]; then
+      echo "dev: installing tools declared in this project's mise config..." >&2
+      exec mise install
+    fi
+    mapfile -t found < <(detect_tools)
+    if [ "${#found[@]}" -eq 0 ] || [ -z "${found[0]:-}" ]; then
+      echo "dev: no known project markers (go.mod, package.json, pyproject.toml, Cargo.toml, Gemfile) found here." >&2
+      echo "     Install explicitly, e.g.:  dev add go node" >&2
+      exit 1
+    fi
+    echo "dev: detected -> ${found[*]} ; installing globally..." >&2
+    exec mise use -g "${found[@]}"
+    ;;
+  add|use|install)
+    shift
+    [ "$#" -gt 0 ] || { echo "dev add: name one or more tools, e.g. 'dev add go node@22'" >&2; exit 1; }
+    exec mise use -g "$@"
+    ;;
+  ls|list)
+    exec mise ls
+    ;;
+  *)
+    exec mise "$@"
+    ;;
+esac

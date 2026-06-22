@@ -86,10 +86,11 @@ claude-container "fix the failing test"   # pass args straight through to claude
 | `claude-container --tools "go node"` | Install toolchains (via mise) before launch |
 | `claude-container --setup` | (Re)run the per-project setup wizard (ports, tools, MCPs, skills, memories) |
 | `claude-container --promote` | Copy this project's own skills/memories up into the global pool |
-| `claude-container --usb /dev/ttyUSB0` | Pass a USB/serial device through (repeatable; e.g. ESP32) |
+| `claude-container --usb` | Detect attached USB devices and pick which to pass through from a checklist |
+| `claude-container --usb /dev/ttyUSB0` | Pass a specific USB/serial device through (repeatable; e.g. ESP32) |
 | `claude-container --rebuild` | (Re)build the image, then run |
 | `claude-container --no-backup` | Skip the pre-run project backup |
-| `claude-container --follow-host` | Adopt the host's currently-active account (e.g. after a `claude-swap`/`cswap` switch) |
+| `claude-container --account-dir DIR` | Live-share a specific account's credentials (default `~/.claude`) |
 | `claude-container --help` | Show usage |
 
 Anything not recognized as one of the flags above is passed through verbatim to
@@ -100,20 +101,54 @@ Anything not recognized as one of the flags above is passed through verbatim to
 The image is deliberately slim and ships **no language runtimes**. It bakes in only
 the [`mise`](https://mise.jdx.dev) binary; you provision toolchains when you need
 them, and they persist in the container HOME (so it's a one-time download, not a
-per-session one). Three ways, pick whichever fits:
+per-session one). Four ways, pick whichever fits:
 
 ```sh
-# 1) Up front, from the launcher:
+# 1) The setup wizard's "Toolchains" checkbox menu (curated: python, node, go,
+#    platformio, rust, bun, deno, java, ruby, zig, uv). Saved to the project config.
+
+# 2) Up front, from the launcher:
 claude-container --tools "go node python"        # installs before claude starts
 
-# 2) Inside the container (shell or via Claude) — the `dev` helper wraps mise:
+# 3) Inside the container (shell or via Claude) — the `dev` helper wraps mise:
 dev                     # auto-detect from go.mod / package.json / pyproject.toml …
 dev add go node@22      # install specific tools (pin versions if you like)
 dev ls                  # what's installed
 mise use -g pnpm uv     # or call mise directly
 
-# 3) Per project: commit a mise.toml or .tool-versions; it's installed on launch.
+# 4) Per project: commit a mise.toml or .tool-versions; it's installed on launch.
 ```
+
+**PlatformIO** (embedded/IoT — ESP32, Arduino, …) is a Python CLI, not a mise
+"core" runtime, so picking it installs `uv` + `pipx:platformio`; the `pio` CLI then
+lands on `PATH` like any other tool. Pair it with a USB device to flash and monitor a
+board from inside the container — either name the node directly (`--usb /dev/ttyACM0`)
+or just run `--usb` with no argument to detect what's plugged in and tick the board
+off a checklist.
+
+### Picking a USB device off a checklist
+
+Don't remember whether your board enumerated as `ttyUSB0`, `ttyACM0`, or something
+else? Run `claude-container --usb` (no node) and it scans the host for USB devices and
+shows a checkbox list — ↑/↓ to move, **SPACE** to toggle, **ENTER** to confirm:
+
+```
+  USB devices to attach — SPACE toggle · ↑/↓ move · a all · ENTER ok · q cancel
+> [x] /dev/ttyUSB0           serial · usb-Silicon_Labs_CP2102_USB_to_UART-if00-port0
+  [ ] /dev/bus/usb/003/009   usb · 18d1:4eeb Espressif USB JTAG/serial debug unit
+  [ ] /dev/bus/usb/005/002   usb · 2b89:0043 UGREEN Mouse
+```
+
+Everything you tick is passed through with `--device`. Two kinds of node show up:
+
+- **`serial ·`** — `/dev/ttyUSB*` / `/dev/ttyACM*` ports (named from `/dev/serial/by-id`
+  or udev when available). This is what `esptool`/`pio` open to flash and monitor.
+- **`usb ·`** — the raw `/dev/bus/usb/BBB/DDD` node for everything `lsusb` reports
+  (hubs are skipped). Use these for libusb-based tools (JTAG probes, DFU, openocd).
+
+The list is built fresh on each launch (USB nodes are ephemeral, so nothing is saved to
+the per-project config), and it falls back to a numbered prompt on a non-interactive
+terminal. `lsusb`/`udevadm` are used when present but optional.
 
 Installed tools are on `PATH` for Claude and everything it runs. Need a C compiler
 for cgo/native addons? `sudo apt-get install build-essential` inside (ephemeral).
@@ -129,14 +164,23 @@ runs a small wizard that asks for **ports**, a shared **network**, **toolchains*
 **MCP servers**, **skills**, and **memories**, and saves them — so later runs just
 apply your choices, no prompts. The **network** is a single-select list (existing
 networks, *isolated*, or *type a new name*): `↑`/`↓` to move, `ENTER` to select.
-The MCP/skill/memory lists are **interactive checkboxes**: `↑`/`↓` to move, `SPACE`
-to toggle, `a` for all, `ENTER` to confirm (`q`/`ESC` cancels). On a terminal that
-can't do that it falls back to typing numbers.
+The **toolchains**, **MCP**, **skill**, and **memory** lists are **interactive
+checkboxes**: `↑`/`↓` to move, `SPACE` to toggle, `a` for all, `ENTER` to confirm
+(`q`/`ESC` cancels). On a terminal that can't do that it falls back to typing
+numbers. Every checkbox list **defaults to nothing selected**; a language detected
+in the project (e.g. `platformio.ini` → PlatformIO, `go.mod` → Go) is flagged with
+`*` as a hint but still starts unchecked.
 
 ```
 ── claude-container setup · dtpm-live-data ──────────────
   Publish ports — 5173 or host:container (space-separated) [none]: 5173
-  Toolchains to install via mise [node]: ⏎
+  Toolchains to install via mise (installed into the persistent HOME):
+  Toolchains (mise) — SPACE toggle · ↑/↓ move · a all · ENTER ok · q cancel
+  > [ ]  python      Python — CPython + pip
+    [ ]  node        Node.js — JS/TS runtime + npm
+    [ ]  go          Go — compiler + toolchain
+    [x] *platformio  PlatformIO — embedded/IoT (ESP32, Arduino); installs the pio CLI
+    [ ]  rust        Rust — rustc + cargo
   Shared network (containers on the same one reach each other by name):
   Shared network — ↑/↓ move · ENTER select · q cancel
     isolated — no shared network (default)
@@ -261,8 +305,9 @@ mise, any `postinstall` runs inside the container (e.g. Playwright's
 
 ### Isolation (what the container can and can't see)
 
-- The host's `~/.claude` is **never mounted** — only your `.credentials.json` is
-  *read once* and copied in. Host MCPs/settings never enter the container, and the
+- The host's `~/.claude` is **never mounted** — only your `.credentials.json` (that one
+  file) is **bind-mounted live**, so the token stays in sync both ways and nothing else
+  of `~/.claude` is shared. Host MCPs/settings never enter the container, and the
   container's MCPs never appear on the host. **Your host Claude stays clean.**
 - MCPs you pick are **per-project** (they live in that project's `.mcp.json`/config),
   so project A's servers don't show up in project B.
@@ -333,30 +378,28 @@ current state** so you always have its pre-session form to fall back on.
   runtimes. Tools are installed at runtime (`--tools`, `dev`, or a project mise config)
   into the persistent HOME, and mise's shim dir is on `PATH` for every process, so the
   image stays small and a tool is a one-time download. See **Toolchains** above.
-- **Credentials (independent hard copy).** On first run the host's
-  `~/.claude/.credentials.json` is **copied** into the container HOME. The host file is
-  only ever **read** — never mounted or written — so switching the host account never
-  touches the container. The container then owns and refreshes its **own** token, so the
-  container and host can hold **different accounts**. It is **re-seeded automatically**
-  when (a) the container copy is missing or empty (e.g. a 0-byte file left by an
-  interrupted run), or (b) the container token has **expired** *and* belongs to the
-  **same account** as the host. Case (b) exists because both sides start from one copied
-  token and therefore share a single OAuth refresh token; once the host refreshes, that
-  shared refresh token rotates and the container's stale copy can no longer refresh
-  itself — so its access token eventually lapses and Claude drops to a login prompt.
-  Re-seeding from the fresh host token recovers it. A container deliberately logged into
-  a **different** account is never clobbered (the accounts are compared via
-  `oauthAccount.accountUuid` in each HOME's `.claude.json`); to adopt the host account
-  there, log in inside the container or delete the container copy.
-- **Following a host account switch (`claude-swap`/`cswap`).** Because the container
-  keeps its **own** account, switching the host account (e.g. with
-  [`claude-swap`](https://pypi.org/project/claude-swap/)) does **not** change which
-  account the container runs — by design. To make the container *adopt* whatever
-  account is live on the host right now, launch with **`--follow-host`**: it re-seeds
-  the container's credentials from the host and syncs the `oauthAccount` identity to
-  match, so the container mirrors the host's currently-active account. Without the
-  flag, the container stays on its independent account (or you can force a one-off
-  re-seed by deleting `home/.claude/.credentials.json`).
+- **Credentials (live-shared, one token).** The chosen account's
+  `~/.claude/.credentials.json` — *only that one file* — is **bind-mounted live** into the
+  container. Host and container therefore share a single token file: whoever refreshes it,
+  the other immediately sees the new token. No copy, no stale refresh token, no re-seed
+  step. Nothing else of `~/.claude` (MCPs, settings, projects, history) is shared.
+  - *Caveat:* the container always **reads** the host's current token, so it picks up host
+    refreshes for free. A refresh **initiated inside** the container persists back to the
+    host only if Claude rewrites the file in place; a temp-file+`rename()` refresh can't
+    write over a single-file bind mount (`EBUSY`). This is rarely hit (the host token is
+    valid for hours); if a container session ever can't persist a refresh, just relaunch —
+    it re-reads the host's fresh token.
+- **Picking the account (`--account-dir`).** Defaults to `~/.claude`. To run a container on
+  a *different* account, keep that account in its own config dir on the host and point the
+  launcher at it:
+  ```sh
+  CLAUDE_CONFIG_DIR=~/.claude-work claude        # log the work account in once, on the host
+  claude-container --account-dir ~/.claude-work  # this container live-shares the work token
+  ```
+  Each account's host sessions and its containers then share that one account's token live.
+  `CLAUDE_CONTAINER_ACCOUNT_DIR` sets the default if you prefer an env var. (This replaces
+  the old hard-copy / independent-account / `--follow-host` model: account selection is now
+  just "which dir," and a host `claude-swap`/`cswap` on `~/.claude` is reflected live.)
 - **No API-key leak.** `ANTHROPIC_API_KEY` is unset before launch so you stay on the
   subscription.
 - **Safe auto mode (default).** Claude is launched with `--permission-mode auto`, its
@@ -397,7 +440,9 @@ current state** so you always have its pre-session form to fall back on.
 - **`claude binary not found`** — install Claude Code on the host and make sure
   `claude` is on your `PATH` (e.g. an npm-global or `~/.local/bin` install), or point
   `CLAUDE_CONTAINER_CLAUDE` straight at the binary.
-- **`no host credentials`** — run `claude` on the host once and log in (subscription).
+- **`no credentials at …`** — run `claude` on the host once and log in (subscription).
+  For a non-default `--account-dir DIR`, log that account in with `CLAUDE_CONFIG_DIR=DIR
+  claude` first.
 - **Claude asks me to log in *inside* the container** — two distinct causes:
   - **First-run onboarding wizard (most common).** A fresh container HOME has valid
     credentials but no `hasCompletedOnboarding` flag in `home/.claude.json`, so Claude
@@ -405,16 +450,15 @@ current state** so you always have its pre-session form to fall back on.
     (you can confirm the token works with `claude -p "hi"` inside the container). The
     launcher now seeds `hasCompletedOnboarding: true` so it boots straight in; **exit and
     relaunch** to pick it up.
-  - **Expired token.** The container's copied token expired and (sharing one rotated
-    OAuth refresh token with the host) couldn't refresh. The launcher now auto-re-seeds an
-    expired token from the host when it's the same account; on an older launcher or a
-    different account, delete `home/.claude/.credentials.json` and relaunch to re-copy the
-    fresh host token.
-- **Container runs the wrong account after a `claude-swap`/`cswap` switch** — expected:
-  the container keeps its **own** account, so a host swap doesn't move it. When the two
-  differ, the launcher prints a `NOTE:` on startup showing both accounts (container vs.
-  host). Relaunch with `claude-container --follow-host` to adopt the host's now-active
-  account (re-seeds creds and syncs the identity). See **How it works → Credentials**.
+  - **Token couldn't be refreshed in place.** The credentials file is shared live, so the
+    container normally rides the host's token. If a long container session needs to refresh
+    the token *itself* and Claude can't rewrite the bind-mounted file (a temp-file+`rename`
+    refresh hits `EBUSY`), **exit and relaunch** — the container re-reads the host's current
+    (refreshed) token. Keeping the host account logged in is enough.
+- **Container runs the wrong account** — it always runs the `--account-dir` account
+  (default `~/.claude`), reflected **live**, so a host `claude-swap`/`cswap` on `~/.claude`
+  is picked up on the next launch with no flag. To run a *different* account, keep it in its
+  own dir and pass `claude-container --account-dir DIR`. See **How it works → Credentials**.
 - **`claude command at …/.local/bin/claude missing or broken · run claude install to
   repair`** — Claude's install self-check expected a native install and tried to "repair"
   it (cloning ~250 MB into the HOME). The launcher now sets `DISABLE_UPDATES=1` and points

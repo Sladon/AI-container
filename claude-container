@@ -11,10 +11,11 @@
 #   claude-container --tools "go node"     install toolchains (via mise) before launch
 #   claude-container --setup               (re)run the per-project setup wizard
 #   claude-container --promote             copy this project's skills/memories into the global pool
+#   claude-container --usb                 detect attached USB devices and pick from a checklist
 #   claude-container --usb /dev/ttyUSB0    pass a USB/serial device through (repeatable; e.g. ESP32)
 #   claude-container --rebuild             (re)build the image, then run
 #   claude-container --no-backup           skip the pre-run backup of the project
-#   claude-container --follow-host         adopt the host's currently-active account (e.g. after a claude-swap/cswap switch)
+#   claude-container --account-dir DIR     live-share a specific account's credentials (default ~/.claude)
 #   claude-container --help
 #
 # Toolchains:
@@ -57,19 +58,17 @@
 #   - The host's live native claude binary is bind-mounted in (always current, no 239M image).
 #   - The current directory is mounted at /workspace (the container's workdir).
 #   - A persistent HOME (the home/ dir next to this script) keeps claude state across runs.
-#   - The host's ~/.claude/.credentials.json is COPIED (hard copy) into the
-#     persistent HOME. The host file is only ever READ, never mounted or written,
-#     so switching the host account never affects the container. The container then
-#     owns and refreshes its OWN token — letting the container and host hold
-#     different accounts. It is re-seeded from the host when missing/empty, or when
-#     the container token has EXPIRED *and* belongs to the SAME account as the host
-#     (the shared OAuth refresh token rotates once the host refreshes, leaving the
-#     container unable to refresh itself; a different container account is left
-#     untouched). Delete the container copy (home/.claude/.credentials.json) to
-#     force a re-seed from the host. Pass --follow-host to make the container ADOPT
-#     the host's currently-active account on launch (re-seeds creds + syncs the
-#     oauthAccount) — the way to pick up a claude-swap/cswap switch without the
-#     manual delete.
+#   - An account's ~/.claude/.credentials.json is BIND-MOUNTED live into the container
+#     (only that one file — never the rest of ~/.claude). Host and container then share
+#     ONE token: whoever refreshes it, the other immediately sees the new token — no copy,
+#     no stale refresh token, no re-seeding. --account-dir DIR selects which account's
+#     credentials to share (default ~/.claude); maintain extra accounts on the host with
+#     `CLAUDE_CONFIG_DIR=DIR claude` and point --account-dir at DIR.
+#     Caveat: the container always READS the host's current token (so it picks up host
+#     refreshes for free). A refresh INITIATED inside the container persists back to the
+#     host only if claude rewrites the file in place; a temp-file+rename() refresh can't
+#     write over a single-file bind mount (EBUSY). Rarely hit (the host token is valid for
+#     hours); if a container session can't persist a refresh, relaunch to re-read it.
 #   - --userns=keep-id keeps file ownership correct in the mounted workspace.
 #   - --firewall locks egress to an allowlist (see init-firewall.sh).
 set -euo pipefail
@@ -197,7 +196,38 @@ detect_project_tools() {
   { [ -f "$WORKDIR/package.json" ] || [ -f "$WORKDIR/pnpm-lock.yaml" ]; } && t+=(node)
   { [ -f "$WORKDIR/pyproject.toml" ] || [ -f "$WORKDIR/requirements.txt" ]; } && t+=(python)
   [ -f "$WORKDIR/Cargo.toml" ] && t+=(rust)
+  { [ -f "$WORKDIR/platformio.ini" ] || [ -d "$WORKDIR/.pio" ]; } && t+=(platformio)
   printf '%s' "${t[*]:-}"
+}
+
+# Curated toolchain menu for the setup wizard. Emits "key<TAB>description" lines for
+# pick_multi; the key is what the picker returns and tool_specs() maps it to the mise
+# tool spec(s) actually handed to `mise use -g`. Keys match detect_project_tools so a
+# detected language shows up flagged (but still UNCHECKED — the menu defaults to none).
+tools_catalog() {
+  printf '%s\t%s\n' \
+    python     "Python — CPython + pip" \
+    node       "Node.js — JS/TS runtime + npm" \
+    go         "Go — compiler + toolchain" \
+    platformio "PlatformIO — embedded/IoT (ESP32, Arduino); installs the pio CLI" \
+    rust       "Rust — rustc + cargo" \
+    bun        "Bun — fast JS runtime / package manager" \
+    deno       "Deno — secure JS/TS runtime" \
+    java       "Java — Temurin JDK" \
+    ruby       "Ruby — interpreter + gem" \
+    zig        "Zig — compiler + build system" \
+    uv         "uv — fast Python package/venv manager"
+}
+
+# Map a tools_catalog key to the mise tool spec(s) it installs (space-separated).
+# Most keys are mise "core:" tools and map 1:1; platformio is a Python CLI installed
+# via mise's pipx backend, which needs uv (or pipx) present first — so it expands to
+# both, and `mise use -g uv pipx:platformio` resolves uv before building platformio.
+tool_specs() {
+  case "$1" in
+    platformio) printf 'uv pipx:platformio' ;;
+    *)          printf '%s' "$1" ;;
+  esac
 }
 
 # Enumerate the global skills pool as "name<TAB>description" lines (name = the skill's
@@ -438,6 +468,79 @@ pick_one() {
   printf '%s' "$chosen"
 }
 
+# ── USB / serial device detection ─────────────────────────────────────────────────────
+# Enumerate USB devices attached to the HOST and emit one "node<TAB>description" line per
+# device on stdout (the exact format pick_multi consumes). Two kinds are surfaced:
+#   • serial ports — /dev/ttyUSB*, /dev/ttyACM* (what esptool / flashing tools open).
+#     Named from /dev/serial/by-id when present, else from udev, else the bare node.
+#   • raw USB devices — /dev/bus/usb/BBB/DDD for everything lsusb reports (JTAG probes,
+#     DFU, libusb gear, etc.). Hubs are skipped. lsusb is optional; without it only the
+#     serial ports are listed.
+# Each node is emitted once (deduped by resolved path). The description is display-only —
+# pick_multi returns the first field (the node), which is what --device passes to podman.
+detect_usb() {
+  local seen=" " link real node bus dev vp desc lc
+  # serial ports, best names first: /dev/serial/by-id/* symlinks encode vendor/model/serial
+  for link in /dev/serial/by-id/*; do
+    [ -e "$link" ] || continue
+    real="$(readlink -f "$link" 2>/dev/null)" || real=""
+    [ -n "$real" ] && [ -e "$real" ] || continue
+    case "$seen" in *" $real "*) continue;; esac
+    seen+="$real "
+    printf '%s\t%s\n' "$real" "serial · $(basename "$link")"
+  done
+  # any remaining tty serial nodes not already covered by a by-id symlink
+  for node in /dev/ttyUSB* /dev/ttyACM*; do
+    [ -e "$node" ] || continue
+    real="$(readlink -f "$node" 2>/dev/null)" || real="$node"
+    case "$seen" in *" $real "*) continue;; esac
+    seen+="$real "
+    local name="serial port" props v m
+    if command -v udevadm >/dev/null 2>&1; then
+      props="$(udevadm info -q property -n "$node" 2>/dev/null)" || props=""
+      v="$(printf '%s\n' "$props" | sed -n 's/^ID_VENDOR_FROM_DATABASE=//p' | head -1)"
+      [ -n "$v" ] || v="$(printf '%s\n' "$props" | sed -n 's/^ID_VENDOR=//p' | head -1)"
+      m="$(printf '%s\n' "$props" | sed -n 's/^ID_MODEL_FROM_DATABASE=//p' | head -1)"
+      [ -n "$m" ] || m="$(printf '%s\n' "$props" | sed -n 's/^ID_MODEL=//p' | head -1)"
+      name="$(printf '%s %s' "$v" "$m" | sed 's/  */ /g; s/^ *//; s/ *$//')"
+      [ -n "$name" ] || name="serial port"
+    fi
+    printf '%s\t%s\n' "$real" "serial · $name"
+  done
+  # raw USB devices via lsusb (optional). Skip hubs / root devices.
+  if command -v lsusb >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      # e.g. "Bus 003 Device 005: ID 303a:1001 Espressif USB JTAG/serial debug unit"
+      bus="$(printf '%s' "$line" | sed -n 's/^Bus \([0-9][0-9][0-9]\) Device \([0-9][0-9][0-9]\):.*/\1/p')"
+      dev="$(printf '%s' "$line" | sed -n 's/^Bus \([0-9][0-9][0-9]\) Device \([0-9][0-9][0-9]\):.*/\2/p')"
+      [ -n "$bus" ] && [ -n "$dev" ] || continue
+      vp="$(printf '%s' "$line" | sed -n 's/.* ID \([0-9a-fA-F]\{4\}:[0-9a-fA-F]\{4\}\).*/\1/p')"
+      desc="$(printf '%s' "$line" | sed -n 's/.* ID [0-9a-fA-F]\{4\}:[0-9a-fA-F]\{4\} *//p')"
+      lc="$(printf '%s' "$desc" | tr '[:upper:]' '[:lower:]')"
+      case "$lc" in *hub*) continue;; esac     # skip hubs (incl. root hubs)
+      node="/dev/bus/usb/$bus/$dev"
+      [ -e "$node" ] || continue
+      [ -n "$desc" ] || desc="USB device"
+      printf '%s\t%s\n' "$node" "usb · ${vp:+$vp }$desc"
+    done < <(lsusb 2>/dev/null)
+  fi
+}
+
+# Detect attached USB devices and let the user check off which to pass through, appending
+# the chosen device nodes to USB_DEVS. Triggered by a bare `--usb` (no node given) so the
+# common case is just `claude-container --usb` -> pick from a live checklist.
+pick_usb_devices() {
+  local listing dev
+  listing="$(detect_usb)"
+  if [ -z "$listing" ]; then
+    echo "claude-container: no USB devices detected (nothing plugged in, or no lsusb/serial nodes on the host)" >&2
+    return 0
+  fi
+  while IFS= read -r dev; do
+    [ -n "$dev" ] && USB_DEVS+=("$dev")
+  done < <(printf '%s\n' "$listing" | pick_multi "USB devices to attach" "" "selected")
+}
+
 # ── shared container network helpers (so 2+ containers reach each other by name) ──────
 # Existing podman networks, one per line (the always-present rootless default "podman"
 # is included — joining it works too).
@@ -493,8 +596,19 @@ run_setup_wizard() {
 
   local ports_in tools_in det
   ports_in="$(ask "Publish ports — 5173 or host:container (space-separated) [none]: ")"
+
+  # Toolchains: a checkbox menu (defaults to none) over a curated catalog. Languages
+  # detected in the project are flagged with '*' as a hint but start unchecked. Each
+  # picked key is expanded to its mise spec(s) via tool_specs (e.g. platformio -> the
+  # uv + pipx:platformio pair) before being saved/installed.
+  echo "Toolchains to install via mise (installed into the persistent HOME):" >&2
   det="$(detect_project_tools)"
-  tools_in="$(ask "Toolchains to install via mise [${det:-none}]: " "$det")"
+  tools_in=""
+  local tk
+  while IFS= read -r tk; do
+    [ -n "$tk" ] || continue
+    tools_in="${tools_in:+$tools_in }$(tool_specs "$tk")"
+  done < <(tools_catalog | pick_multi "Toolchains (mise)" "$det" "detected in this project")
 
   echo "Shared network (containers on the same one reach each other by name):" >&2
   # Single-select: isolated (default), any existing podman network, or type a new name.
@@ -675,7 +789,7 @@ DO_FIREWALL=0
 DO_BACKUP=1
 DO_SETUP=0    # --setup -> (re)run the per-project setup wizard
 DO_PROMOTE=0  # --promote -> copy this project's skills/memories up into the global pool
-DO_FOLLOW_HOST=0  # --follow-host -> adopt the host's currently-active account (re-seed + sync oauthAccount)
+ACCOUNT_DIR="${CLAUDE_CONTAINER_ACCOUNT_DIR:-$HOME/.claude}"  # --account-dir -> which account's .claude to live-share creds from
 [ "${CLAUDE_CONTAINER_NO_BACKUP:-0}" = "1" ] && DO_BACKUP=0
 ENTRY="claude"
 ARGS=()
@@ -691,7 +805,9 @@ while [ $# -gt 0 ]; do
     --firewall) DO_FIREWALL=1 ;;
     --setup)    DO_SETUP=1 ;;
     --promote)  DO_PROMOTE=1 ;;
-    --follow-host) DO_FOLLOW_HOST=1 ;;
+    --account-dir|--account)
+      [ $# -ge 2 ] || die "$1 needs a path, e.g. --account-dir ~/.claude-work"
+      ACCOUNT_DIR="$2"; shift ;;
     -p|--publish)
       [ $# -ge 2 ] || die "$1 needs a value, e.g. -p 5173:5173"
       PORTS+=("$2"); shift ;;
@@ -702,8 +818,13 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || die "--tools needs a value, e.g. --tools \"go node\""
       TOOLS="${TOOLS:+$TOOLS }$2"; shift ;;
     --usb)
-      [ $# -ge 2 ] || die "--usb needs a device, e.g. --usb /dev/ttyUSB0"
-      USB_DEVS+=("$2"); shift ;;
+      # `--usb /dev/ttyUSB0` -> attach that node explicitly (repeatable, as before).
+      # `--usb` with no node -> detect attached USB devices and show a checklist to pick.
+      if [ $# -ge 2 ] && [ "${2#/}" != "$2" ]; then
+        USB_DEVS+=("$2"); shift
+      else
+        pick_usb_devices
+      fi ;;
     --help|-h)
       # print the leading comment block (everything up to 'set -euo pipefail')
       awk 'NR>=2 && /^#/ {sub(/^# ?/,""); print; next} NR>=2 {exit}' "$0"; exit 0 ;;
@@ -750,54 +871,27 @@ if [ "$DO_REBUILD" = 1 ] || ! podman image exists "$IMAGE"; then
   podman build "${DNS_ARGS[@]}" -t "$IMAGE" -f "$PROJECT_DIR/Containerfile" "$PROJECT_DIR"
 fi
 
-# --- persistent container HOME (claude state) + live host credentials ---
+# --- persistent container HOME (claude state) + live-shared account credentials ---
+# The chosen account's credentials file is BIND-MOUNTED live into the container (see the
+# podman args below), so host and container share one token file. ACCOUNT_DIR selects the
+# account (default ~/.claude; --account-dir DIR picks another).
 mkdir -p "$STATE_HOME/.claude"
-HOST_CREDS="$HOME/.claude/.credentials.json"
-CONTAINER_CREDS="$STATE_HOME/.claude/.credentials.json"
-[ -f "$HOST_CREDS" ] || die "no host credentials at $HOST_CREDS — run 'claude' on the host and log in first (subscription)."
+ACCOUNT_DIR="${ACCOUNT_DIR%/}"                              # tolerate a trailing slash
+HOST_CREDS="$ACCOUNT_DIR/.credentials.json"
+CONTAINER_CREDS="$STATE_HOME/.claude/.credentials.json"    # bind-mount target (see below)
+[ -f "$HOST_CREDS" ] || die "no credentials at $HOST_CREDS — run 'CLAUDE_CONFIG_DIR=\"$ACCOUNT_DIR\" claude' on the host and log in first (subscription)."
+# Ensure the mount target exists so podman binds the file cleanly; its contents are shadowed
+# by the live host file once mounted. Drop any stale pre-mount copy left by older launchers.
+rm -f "$CONTAINER_CREDS" 2>/dev/null || true
+: > "$CONTAINER_CREDS" && chmod 600 "$CONTAINER_CREDS"
 
-# --- credential helpers (jq preferred, python3 fallback; both optional) --------------
-# These let the seed decision below inspect the OAuth token's expiry and the account it
-# belongs to WITHOUT ever printing a secret. If neither jq nor python3 is present they
-# fail "unknown", and seeding falls back to the missing/empty rule only.
-_creds_expires_at() {  # echo the OAuth expiresAt (epoch ms) of a credentials file, else nothing
-  local f="$1"; [ -s "$f" ] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r '(.claudeAiOauth.expiresAt // .expiresAt) // empty' "$f" 2>/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
-try:
- d=json.load(open(sys.argv[1])); o=d.get("claudeAiOauth",d); e=o.get("expiresAt")
- print(e if e is not None else "")
-except Exception: pass' "$f" 2>/dev/null
-  fi
-}
-_oauth_account() {  # echo oauthAccount.accountUuid recorded in a HOME's .claude.json, else nothing
-  local f="$1/.claude.json"; [ -s "$f" ] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r '.oauthAccount.accountUuid // empty' "$f" 2>/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
-try: print(json.load(open(sys.argv[1])).get("oauthAccount",{}).get("accountUuid","") or "")
-except Exception: pass' "$f" 2>/dev/null
-  fi
-}
-_oauth_email() {  # echo oauthAccount.emailAddress recorded in a HOME's .claude.json, for a human-readable label
-  local f="$1/.claude.json"; [ -s "$f" ] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r '.oauthAccount.emailAddress // empty' "$f" 2>/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys
-try: print(json.load(open(sys.argv[1])).get("oauthAccount",{}).get("emailAddress","") or "")
-except Exception: pass' "$f" 2>/dev/null
-  fi
-}
-_sync_oauth_account() {  # copy the host's whole .oauthAccount block into the container's .claude.json
-  # Used by --follow-host: claude-swap/cswap rewrites both .credentials.json AND the
-  # oauthAccount block in .claude.json, so adopting a swap means mirroring both — else
-  # the container runs the new token but still shows (and compares against, for future
-  # same-account re-seeds) the OLD account's identity. Other .claude.json keys are kept.
-  local cj="$STATE_HOME/.claude.json" hostj="$HOME/.claude.json"
+# --- credential helper (jq preferred, python3 fallback; both optional) --------------
+_sync_oauth_account() {  # mirror the shared account's .oauthAccount block into the container's .claude.json
+  # The token is bind-mounted, but the container's .claude.json carries the human-readable
+  # account identity (oauthAccount). Copy it from the chosen account's .claude.json so the
+  # container DISPLAYS the right account; cosmetic only (the mounted token authenticates
+  # regardless), and it reads only $ACCOUNT_DIR/.claude.json, nothing else. Other keys kept.
+  local cj="$STATE_HOME/.claude.json" hostj="$ACCOUNT_DIR/.claude.json"
   [ -s "$hostj" ] || return 0
   [ -s "$cj" ] || { echo '{}' > "$cj"; chmod 600 "$cj" 2>/dev/null || true; }
   if command -v jq >/dev/null 2>&1; then
@@ -890,77 +984,17 @@ _ensure_claude_install() {
   fi
 }
 
-# Hard copy: seed the container's OWN credentials from the host, so the container
-# keeps an account independent of the host (switch the host account freely without
-# affecting the container). The host file is only ever READ.
-#
-# Re-seed whenever the container copy is:
-#  (1) missing OR empty/zero-byte — an interrupted older run could leave a 0-byte file
-#      owned by the container's mapped root, and the old "[ ! -f ]" guard would then
-#      never re-copy, wedging login permanently; OR
-#  (2) EXPIRED *and* on the SAME account as the host. The container starts from a copy
-#      of the host's token, so the two share one OAuth refresh token; once the host
-#      refreshes, that shared refresh token rotates and the container's stale copy can
-#      no longer refresh itself — so when its access token lapses it drops to a login
-#      prompt. Re-seeding from the (fresh) host token recovers it. We gate this on the
-#      accounts matching (via oauthAccount.accountUuid in each HOME's .claude.json) so a
-#      deliberately DIFFERENT container account is never silently clobbered; if the
-#      container has no recorded account yet, there's nothing distinct to protect.
-# We rm first because a stale file may not be writable by us (only removable via the dir
-# we own); the fresh copy is created owned by the host user (uid 1000), which
-# --userns=keep-id maps to the in-container claude user so it can refresh its token.
-reseed_creds=0
-if [ ! -s "$CONTAINER_CREDS" ]; then
-  reseed_creds=1
-elif [ "$DO_FOLLOW_HOST" = 1 ]; then
-  # --follow-host: unconditionally adopt the host's currently-active account (e.g. the
-  # one claude-swap/cswap just switched to). Re-seed the token regardless of expiry or
-  # which account the container held; the oauthAccount sync below realigns the identity.
-  reseed_creds=1
-  host_acct="$(_oauth_account "$HOME")"; cont_acct="$(_oauth_account "$STATE_HOME")"
-  if [ -n "$host_acct" ] && [ "$host_acct" != "$cont_acct" ]; then
-    echo "claude-container: --follow-host — adopting host account ${host_acct} (was ${cont_acct:-none})." >&2
-  fi
-else
-  c_exp="$(_creds_expires_at "$CONTAINER_CREDS")"; now_ms=$(( $(date +%s) * 1000 ))
-  # 5-minute grace: also re-seed a token about to lapse, so it doesn't die mid-session.
-  if [ -n "$c_exp" ] && [ "$c_exp" -lt "$(( now_ms + 300000 ))" ] 2>/dev/null; then
-    host_acct="$(_oauth_account "$HOME")"; cont_acct="$(_oauth_account "$STATE_HOME")"
-    if [ -z "$cont_acct" ] || { [ -n "$host_acct" ] && [ "$cont_acct" = "$host_acct" ]; }; then
-      reseed_creds=1
-      echo "claude-container: container token expired — re-seeding from host (same account)." >&2
-    else
-      echo "claude-container: WARN: container token expired but it's a DIFFERENT account than the host; not re-seeding. Log in inside the container, or delete $CONTAINER_CREDS to adopt the host account." >&2
-    fi
-  fi
-fi
-if [ "$reseed_creds" = 1 ]; then
-  rm -f "$CONTAINER_CREDS" 2>/dev/null || true
-  cp "$HOST_CREDS" "$CONTAINER_CREDS"
-  chmod 600 "$CONTAINER_CREDS"
-fi
-# --follow-host also mirrors the host's account identity, so the container shows the
-# adopted account and future same-account expiry re-seeds compare correctly.
-[ "$DO_FOLLOW_HOST" = 1 ] && _sync_oauth_account
+# Credentials are LIVE-SHARED, not copied: $HOST_CREDS is bind-mounted onto
+# $CONTAINER_CREDS in the podman args below, so host and container read/write one token
+# file — refresh on either side is seen by the other, with no re-seed step at all. We only
+# mirror the chosen account's identity so the container displays the right account.
+_sync_oauth_account
 
 # Valid creds alone aren't enough to boot straight in. Seed the container HOME so Claude
 # skips its first-run wizard (reads as a login prompt) and the /workspace trust prompt, and
 # point ~/.local/bin/claude at the bind-mounted binary so it doesn't warn / self-install.
 _seed_claude_json
 _ensure_claude_install
-
-# Heads-up when the container is running a DIFFERENT account than the host's currently
-# active one (e.g. you switched the host with claude-swap/cswap but didn't pass
-# --follow-host, so the container kept its independent account). Purely informational —
-# we don't change anything — and it tells you how to adopt the host account if that's
-# what you meant. Skipped under --follow-host (they now match) and when either side's
-# account is unknown (no oauthAccount recorded yet → nothing to compare).
-host_acct="$(_oauth_account "$HOME")"; cont_acct="$(_oauth_account "$STATE_HOME")"
-if [ "$DO_FOLLOW_HOST" != 1 ] && [ -n "$host_acct" ] && [ -n "$cont_acct" ] && [ "$host_acct" != "$cont_acct" ]; then
-  host_label="$(_oauth_email "$HOME")"; cont_label="$(_oauth_email "$STATE_HOME")"
-  echo "claude-container: NOTE: container account [${cont_label:-$cont_acct}] differs from host account [${host_label:-$host_acct}]." >&2
-  echo "claude-container:       Running on the container's own account. Relaunch with --follow-host to adopt the host's." >&2
-fi
 
 # Never leak an API key into the container: that silently flips billing to
 # pay-per-token instead of the subscription. Strip it from the child env.
@@ -1022,6 +1056,10 @@ PODMAN_ARGS=(
   "${NET_ARGS[@]}"
   -v "$CLAUDE_BIN":/usr/local/bin/claude:ro
   -v "$STATE_HOME":/home/claude
+  # Live-shared account token: overlays the one file on top of the HOME mount so host and
+  # container share it (refresh on either side is visible to the other). Nothing else of
+  # ~/.claude is shared. Must come AFTER the HOME mount above to layer correctly.
+  -v "$HOST_CREDS":/home/claude/.claude/.credentials.json
   -v "$WORKDIR":/workspace
   -w /workspace
   -e HOME=/home/claude
